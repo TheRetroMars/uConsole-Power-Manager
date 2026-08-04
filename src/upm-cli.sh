@@ -9,7 +9,6 @@ readonly SERVICE_BATT="upm_batt_monitor.service"
 readonly FILE_PATH_POWER_KEY_LOCK="/run/upm/upm_power_key.lock"
 readonly FILE_PATH_BATTERY_LOCK="/run/upm/upm_battery.lock"
 readonly DIR_PATH_CPU_POLICY="/sys/devices/system/cpu/cpufreq/policy0"
-readonly FILE_PATH_CPU_FREQ_BACKUP="/run/upm/upm_cpu_freq.bak"
 
 # --- 2. Hook Paths ---
 readonly HOOK_SHORT_PRESS="/opt/upm/hooks/upm_hook_short_press.sh"
@@ -983,79 +982,7 @@ upm_evaluate_system_state() {
   fi
 }
 
-# ==============================================================================
-# upm_apply_powersave
-#
-# Applies hardware limits and hooks for powersave mode.
-#
-# Globals:
-#   FILE_PATH_CPU_FREQ_BACKUP
-#   DIR_PATH_CPU_POLICY
-#   HOOK_FREQ_POWERSAVE
-# Arguments:
-#   None
-# Outputs:
-#   None
-# Returns:
-#   0 on success.
-# ==============================================================================
-upm_apply_powersave() {
-  log_msg "INFO" "Adjusting to most power saving..."
-  if [ ! -f "$FILE_PATH_CPU_FREQ_BACKUP" ]; then
-    local c_max
-    c_max=$(cat "$DIR_PATH_CPU_POLICY/scaling_max_freq" 2>/dev/null)
-    local c_min
-    c_min=$(cat "$DIR_PATH_CPU_POLICY/scaling_min_freq" 2>/dev/null)
-    if [ -n "$c_max" ] && [ -n "$c_min" ]; then
-      echo "${c_max},${c_min}" > "$FILE_PATH_CPU_FREQ_BACKUP"
-    fi
-  fi
-  local hw_min
-  hw_min=$(cat "$DIR_PATH_CPU_POLICY/cpuinfo_min_freq" 2>/dev/null)
-  if [ -n "$hw_min" ]; then
-    echo "$hw_min" > "$DIR_PATH_CPU_POLICY/scaling_min_freq" 2>/dev/null
-    echo "$hw_min" > "$DIR_PATH_CPU_POLICY/scaling_max_freq" 2>/dev/null
-  fi
-  bash "$HOOK_FREQ_POWERSAVE" &
-  upm_notify_user "Powersave mode (CPU minimum freq)"
-}
 
-# ==============================================================================
-# upm_apply_normal
-#
-# Restores hardware limits and hooks for normal mode.
-#
-# Globals:
-#   FILE_PATH_CPU_FREQ_BACKUP
-#   DIR_PATH_CPU_POLICY
-#   HOOK_FREQ_RESTORE
-# Arguments:
-#   None
-# Outputs:
-#   None
-# Returns:
-#   0 on success.
-# ==============================================================================
-upm_apply_normal() {
-  log_msg "INFO" "Adjusting to restore..."
-  if [ -f "$FILE_PATH_CPU_FREQ_BACKUP" ]; then
-    IFS=',' read -r b_max b_min < "$FILE_PATH_CPU_FREQ_BACKUP"
-    echo "$b_max" > "$DIR_PATH_CPU_POLICY/scaling_max_freq" 2>/dev/null
-    echo "$b_min" > "$DIR_PATH_CPU_POLICY/scaling_min_freq" 2>/dev/null
-    rm -f "$FILE_PATH_CPU_FREQ_BACKUP"
-  else
-    local h_max
-    h_max=$(cat "$DIR_PATH_CPU_POLICY/cpuinfo_max_freq" 2>/dev/null)
-    local h_min
-    h_min=$(cat "$DIR_PATH_CPU_POLICY/cpuinfo_min_freq" 2>/dev/null)
-    if [ -n "$h_max" ] && [ -n "$h_min" ]; then
-      echo "$h_max" > "$DIR_PATH_CPU_POLICY/scaling_max_freq" 2>/dev/null
-      echo "$h_min" > "$DIR_PATH_CPU_POLICY/scaling_min_freq" 2>/dev/null
-    fi
-  fi
-  bash "$HOOK_FREQ_RESTORE" &
-  upm_notify_user "Normal mode (CPU dynamic freq)"
-}
 
 # ==============================================================================
 # upm_apply_system_state
@@ -1099,9 +1026,9 @@ upm_apply_system_state() {
     fi
 
     if [ "$target" = "$BATT_FREQ_MODE_POWER_SAVE" ]; then
-      upm_apply_powersave
+      upm_cmd_power "powersave"
     elif [ "$target" = "$BATT_FREQ_MODE_NORMAL" ]; then
-      upm_apply_normal
+      upm_cmd_power "balance"
     fi
   ) &
   TIMER_PID=$!
@@ -1116,6 +1043,7 @@ upm_apply_system_state() {
 #   BATT_FREQ_MODE_NORMAL
 #   UPM_ENABLE_DEBUG
 #   FILE_PATH_BATTERY_LOCK
+#   LAST_BATT_LEVEL, HW_BL_POWER, HW_HAS_EXT, HW_BATT_CAP, HW_IS_CHARGING, BATT_FIFO_PATH
 # Arguments:
 #   $1 - is_dry_run: True to simulate CPU frequency adjustments.
 # Outputs:
@@ -1125,28 +1053,29 @@ upm_apply_system_state() {
 # ==============================================================================
 upm_monitor_battery() {
   local is_dry_run="${1:-false}"
+  local p_ov b_ov lock_pid current_target
 
-  mkdir -p /run/upm
-  chmod 755 /run/upm 2>/dev/null
+  # Best effort runtime dir creation.
+  mkdir -p /run/upm 2>/dev/null || true
+  chmod 755 /run/upm 2>/dev/null || true
 
-  if [ -f "$FILE_PATH_BATTERY_LOCK" ]; then
-    local lock_pid
+  if [[ -f "$FILE_PATH_BATTERY_LOCK" ]]; then
     lock_pid=$(cat "$FILE_PATH_BATTERY_LOCK")
     if kill -0 "$lock_pid" 2>/dev/null; then
       log_msg "ERROR" "Battery monitor is already running (PID: $lock_pid)."
       exit 1
     fi
   fi
-  echo $$ > "$FILE_PATH_BATTERY_LOCK"
+  printf '%s\n' "$$" > "$FILE_PATH_BATTERY_LOCK"
 
-  if [ "$is_dry_run" = true ]; then
+  if [[ "$is_dry_run" == true ]]; then
     UPM_ENABLE_DEBUG="true"
     log_msg "WARN" "=== DRY RUN MODE ENABLED (Battery Monitor) ==="
   else
     log_msg "INFO" "Starting battery monitor..."
   fi
 
-  local current_target="$BATT_FREQ_MODE_NORMAL"
+  current_target="$BATT_FREQ_MODE_NORMAL"
   BATT_FIFO_PATH="/run/upm/upm_events_$$.fifo"
 
   LAST_BATT_LEVEL=""
@@ -1166,6 +1095,22 @@ upm_monitor_battery() {
 
   upm_read_hardware_sensors
   upm_check_and_fire_battery_hooks
+
+  # Boot Pre-flight and persistence recovery
+  if [[ "$HW_BATT_CAP" -lt 30 ]] && [[ "$HW_IS_CHARGING" == "false" ]]; then
+    log_msg "WARN" "Low battery on boot. Forcing powersave and low brightness."
+    upm_cmd_power "powersave"
+    upm_cmd_bright 2
+  else
+    if [[ -f "/var/lib/upm/power_manual_override" ]]; then
+      p_ov=$(cat "/var/lib/upm/power_manual_override" 2>/dev/null)
+      [[ -n "$p_ov" ]] && upm_cmd_power "$p_ov"
+    fi
+    if [[ -f "/var/lib/upm/bright_manual_override" ]]; then
+      b_ov=$(cat "/var/lib/upm/bright_manual_override" 2>/dev/null)
+      [[ -n "$b_ov" ]] && upm_cmd_bright "$b_ov"
+    fi
+  fi
 
   local init_target
   init_target=$(upm_evaluate_system_state "$current_target")
@@ -1223,6 +1168,104 @@ upm_monitor_battery() {
 # Returns:
 #   0 on success.
 # ==============================================================================
+# ==============================================================================
+# upm_cmd_power
+#
+# Sets CPU power mode (powersave or balance).
+#
+# Globals:
+#   DIR_PATH_CPU_POLICY
+#   HOOK_FREQ_POWERSAVE, HOOK_FREQ_RESTORE
+# Arguments:
+#   $1 - target: 'powersave' or 'balance'.
+# Outputs:
+#   None
+# Returns:
+#   0 on success.
+# ==============================================================================
+upm_cmd_power() {
+  local target="$1"
+  local flag_file="/var/lib/upm/power_manual_override"
+  local hw_max
+  # Best effort directory creation.
+  mkdir -p /var/lib/upm 2>/dev/null || true
+  if [[ "$target" == "powersave" ]]; then
+    log_msg "INFO" "Setting CPU power mode to powersave (1.5GHz)"
+    # Best effort sysfs writes.
+    printf '%s\n' "1500000" \
+      > "$DIR_PATH_CPU_POLICY/scaling_max_freq" 2>/dev/null || true
+    printf '%s\n' "powersave" > "$flag_file" 2>/dev/null || true
+    bash "$HOOK_FREQ_POWERSAVE" &
+  elif [[ "$target" == "balance" ]]; then
+    log_msg "INFO" "Setting CPU power mode to balance (2.4GHz)"
+    hw_max=$(cat "$DIR_PATH_CPU_POLICY/cpuinfo_max_freq" 2>/dev/null) || true
+    [[ -z "$hw_max" ]] && hw_max="2400000"
+    # Best effort sysfs writes.
+    printf '%s\n' "$hw_max" \
+      > "$DIR_PATH_CPU_POLICY/scaling_max_freq" 2>/dev/null || true
+    printf '%s\n' "ondemand" \
+      > "$DIR_PATH_CPU_POLICY/scaling_governor" 2>/dev/null || true
+    printf '%s\n' "balance" > "$flag_file" 2>/dev/null || true
+    bash "$HOOK_FREQ_RESTORE" &
+  else
+    log_msg "ERROR" "Invalid power mode: $target. Use 'powersave' or 'balance'."
+    return 1
+  fi
+}
+
+# ==============================================================================
+# upm_cmd_bright
+#
+# Sets screen brightness.
+#
+# Globals:
+#   SYS_PATH_BACKLIGHT
+# Arguments:
+#   $1 - target: 1-9, up, or down.
+# Outputs:
+#   None
+# Returns:
+#   0 on success.
+# ==============================================================================
+upm_cmd_bright() {
+  local target="$1"
+  local flag_file="/var/lib/upm/bright_manual_override"
+  local bl_path max_b cur_b new_b
+  # Best effort directory creation.
+  mkdir -p /var/lib/upm 2>/dev/null || true
+  _get_backlight_path
+  bl_path="$SYS_PATH_BACKLIGHT"
+  if [[ -z "$bl_path" ]]; then
+    log_msg "ERROR" "Backlight path not found."
+    return 1
+  fi
+  max_b=$(cat "$bl_path/max_brightness" 2>/dev/null || printf '%s\n' "9")
+  cur_b=$(cat "$bl_path/brightness" 2>/dev/null || printf '%s\n' "5")
+  new_b="$cur_b"
+
+  if [[ "$target" == "up" ]]; then
+    new_b=$((cur_b + 1))
+  elif [[ "$target" == "down" ]]; then
+    new_b=$((cur_b - 1))
+  elif [[ "$target" =~ ^[1-9]$ ]]; then
+    new_b="$target"
+  else
+    log_msg "ERROR" "Invalid brightness: $target. Use 1-9, up, or down."
+    return 1
+  fi
+
+  if [[ "$new_b" -gt "$max_b" ]]; then
+    new_b="$max_b"
+  elif [[ "$new_b" -lt 1 ]]; then
+    new_b=1
+  fi
+
+  log_msg "INFO" "Setting brightness to $new_b"
+  # Best effort sysfs writes.
+  printf '%s\n' "$new_b" > "$bl_path/brightness" 2>/dev/null || true
+  printf '%s\n' "$new_b" > "$flag_file" 2>/dev/null || true
+}
+
 print_help() {
 
   upm_version
@@ -1235,6 +1278,8 @@ print_help() {
   echo "  start                   Start background monitoring."
   echo "  stop                    Stop background monitoring."
   echo "  restart                 Restart background monitoring."
+  echo "  power [powersave|balance] Set CPU power mode."
+  echo "  bright [1-9|up|down]      Adjust screen brightness."
   echo ""
   echo "Device Control Commands:"
   echo "  device_sleep_or_resume  Toggle deep sleep state (FB and Backlight)."
@@ -1325,6 +1370,8 @@ main() {
     dry_run_monitor_power_key) check_root; upm_monitor_power_key true ;;
     monitor_battery) check_root; upm_monitor_battery false ;;
     dry_run_monitor_battery) check_root; upm_monitor_battery true ;;
+    power) check_root; upm_cmd_power "$2" ;;
+    bright) check_root; upm_cmd_bright "$2" ;;
     test_logic)
       if [ -z "$5" ]; then
         echo "Usage: upm test_logic <bl_power> <has_ext> <batt_cap>" \
