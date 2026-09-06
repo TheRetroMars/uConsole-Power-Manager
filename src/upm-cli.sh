@@ -11,12 +11,13 @@ readonly FILE_PATH_BATTERY_LOCK="/run/upm/upm_battery.lock"
 readonly DIR_PATH_CPU_POLICY="/sys/devices/system/cpu/cpufreq/policy0"
 
 # --- 2. Hook Paths ---
-readonly HOOK_SHORT_PRESS="/opt/upm/hooks/upm_hook_short_press.sh"
-readonly HOOK_HOLD_2S="/opt/upm/hooks/upm_hook_hold_2s.sh"
-readonly HOOK_HOLD_5S="/opt/upm/hooks/upm_hook_hold_5s.sh"
-readonly HOOK_HOLD_10S="/opt/upm/hooks/upm_hook_hold_10s.sh"
-readonly HOOK_FREQ_POWERSAVE="/opt/upm/hooks/upm_hook_freq_powersave.sh"
-readonly HOOK_FREQ_RESTORE="/opt/upm/hooks/upm_hook_freq_restore.sh"
+readonly DIR_PATH_HOOKS="/opt/upm/hooks"
+readonly HOOK_SHORT_PRESS="${DIR_PATH_HOOKS}/upm_hook_short_press.sh"
+readonly HOOK_HOLD_2S="${DIR_PATH_HOOKS}/upm_hook_hold_2s.sh"
+readonly HOOK_HOLD_5S="${DIR_PATH_HOOKS}/upm_hook_hold_5s.sh"
+readonly HOOK_HOLD_10S="${DIR_PATH_HOOKS}/upm_hook_hold_10s.sh"
+readonly HOOK_FREQ_POWERSAVE="${DIR_PATH_HOOKS}/upm_hook_freq_powersave.sh"
+readonly HOOK_FREQ_RESTORE="${DIR_PATH_HOOKS}/upm_hook_freq_restore.sh"
 
 # --- 3. Timing & Modes ---
 
@@ -25,6 +26,30 @@ readonly BACKLIGHT_FLASH_INTERVAL_SEC="0.5"
 
 readonly BATT_FREQ_MODE_NORMAL="normal"
 readonly BATT_FREQ_MODE_POWER_SAVE="powersave"
+
+readonly DIR_PATH_UPM_STATE="/var/lib/upm"
+readonly FILE_PATH_POWER_MANUAL_OVERRIDE="${DIR_PATH_UPM_STATE}/power_manual_override"
+readonly FILE_PATH_BRIGHT_MANUAL_OVERRIDE="${DIR_PATH_UPM_STATE}/bright_manual_override"
+readonly FILE_PATH_LOW_BATT_BREAKTHROUGH="${DIR_PATH_UPM_STATE}/low_battery_breakthrough"
+
+readonly UPM_MODE_POWERSAVE="powersave"
+readonly UPM_MODE_BALANCE="balance"
+readonly UPM_GOV_ONDEMAND="ondemand"
+
+readonly UPM_CPU_FREQ_POWERSAVE="1500000"
+readonly UPM_CPU_FREQ_MAX="2400000"
+
+readonly UPM_BRIGHTNESS_DEFAULT="5"
+readonly UPM_BRIGHTNESS_LOW_BATT="2"
+readonly UPM_BL_POWER_OFF="4"
+
+readonly UPM_BATT_CAP_FULL="100"
+readonly UPM_BATT_CAP_LOW="30"
+readonly UPM_BATT_STATE_CHARGING="Charging"
+readonly UPM_BATT_STATE_DISCHARGING="Discharging"
+
+readonly UPM_INVOKE_MANUAL="manual"
+readonly UPM_INVOKE_AUTO="auto"
 
 # --- 4. Mutable Globals & Init ---
 
@@ -72,21 +97,30 @@ upm_decide_target_state() {
   local batt_cap="$3"
   local is_charging="$4"
 
+  local is_break="false"
+  [[ -f "$FILE_PATH_LOW_BATT_BREAKTHROUGH" ]] && is_break="true"
+
   local cond_powersave="false"
-  if { { [ "$bl_power_val" = "4" ] && [ "$has_ext" = "false" ]; } || \
-       [ "$batt_cap" -lt 30 ]; } && [ "$is_charging" = "false" ]; then
-    cond_powersave="true"
+  if [[ "$is_charging" == "false" ]]; then
+    if [[ "$bl_power_val" == "$UPM_BL_POWER_OFF" && "$has_ext" == "false" ]]; then
+      cond_powersave="true"
+    elif [[ "$batt_cap" -le "$UPM_BATT_CAP_LOW" && "$is_break" == "false" ]]; then
+      cond_powersave="true"
+    fi
   fi
 
   local cond_restore="false"
-  if { { [ "$bl_power_val" != "4" ] || [ "$has_ext" = "true" ]; } && \
-       [ "$batt_cap" -ge 30 ]; } || [ "$is_charging" = "true" ]; then
-    cond_restore="true"
+  if [[ "$cond_powersave" == "false" ]]; then
+    if [[ ( "$bl_power_val" != "$UPM_BL_POWER_OFF" || "$has_ext" == "true" ) && \
+          ( "$batt_cap" -ge "$UPM_BATT_CAP_LOW" || "$is_break" == "true" ) ]] || \
+       [[ "$is_charging" == "true" ]]; then
+      cond_restore="true"
+    fi
   fi
 
-  if [ "$cond_powersave" = "true" ]; then
+  if [[ "$cond_powersave" == "true" ]]; then
     echo "$BATT_FREQ_MODE_POWER_SAVE"
-  elif [ "$cond_restore" = "true" ]; then
+  elif [[ "$cond_restore" == "true" ]]; then
     echo "$BATT_FREQ_MODE_NORMAL"
   else
     echo "none"
@@ -916,6 +950,27 @@ upm_read_hardware_sensors() {
 }
 
 # ==============================================================================
+# _get_current_brightness
+#
+# Retrieves current backlight brightness safely with fallback.
+#
+# Globals:
+#   SYS_PATH_BACKLIGHT
+# Arguments:
+#   None
+# Outputs:
+#   Writes brightness level to stdout.
+# Returns:
+#   0 on success.
+# ==============================================================================
+_get_current_brightness() {
+  if [[ -n "$SYS_PATH_BACKLIGHT" && -f "$SYS_PATH_BACKLIGHT/brightness" ]]; then
+    cat "$SYS_PATH_BACKLIGHT/brightness" 2>/dev/null && return 0
+  fi
+  printf '%s\n' "$UPM_BRIGHTNESS_DEFAULT"
+}
+
+# ==============================================================================
 # upm_check_and_fire_battery_hooks
 #
 # Fires battery threshold hooks when battery level crosses defined limits.
@@ -923,26 +978,58 @@ upm_read_hardware_sensors() {
 # Globals:
 #   HW_BATT_CAP
 #   LAST_BATT_LEVEL
+#   HW_IS_CHARGING
+#   LAST_IS_CHARGING
 # Arguments:
 #   None
 # Outputs:
 #   None
+# Side Effects:
+#   Mutates LAST_IS_CHARGING and LAST_BATT_LEVEL to current hardware state.
+#   Spawns background processes for battery hooks.
 # Returns:
 #   0 on success.
 # ==============================================================================
 upm_check_and_fire_battery_hooks() {
-  if [ -n "$LAST_BATT_LEVEL" ] && [ "$HW_BATT_CAP" -ne "$LAST_BATT_LEVEL" ]; then
+  local cur_b hook_script
+
+  if [[ -n "$LAST_IS_CHARGING" && "$HW_IS_CHARGING" != "$LAST_IS_CHARGING" ]]; then
+    log_msg "DEBUG" \
+      "[Eval] Charging changed: $LAST_IS_CHARGING -> $HW_IS_CHARGING"
+    if [[ "$HW_IS_CHARGING" == "true" ]]; then
+      if ! rm -f "$FILE_PATH_LOW_BATT_BREAKTHROUGH" 2>/dev/null; then
+        log_msg "ERROR" "Failed to remove low_battery_breakthrough flag"
+      fi
+      cur_b=$(_get_current_brightness)
+      if [[ "$cur_b" -lt "$UPM_BRIGHTNESS_DEFAULT" ]]; then
+        log_msg "INFO" "Charging detected, bumping brightness to $UPM_BRIGHTNESS_DEFAULT."
+        upm_cmd_bright "$UPM_BRIGHTNESS_DEFAULT" "$UPM_INVOKE_AUTO"
+      fi
+    fi
+  fi
+  LAST_IS_CHARGING="$HW_IS_CHARGING"
+
+  if [[ "$HW_BATT_CAP" -le "$UPM_BATT_CAP_LOW" && "$HW_IS_CHARGING" == "false" && \
+        ! -f "$FILE_PATH_LOW_BATT_BREAKTHROUGH" ]]; then
+    cur_b=$(_get_current_brightness)
+    if [[ "$cur_b" -gt "$UPM_BRIGHTNESS_LOW_BATT" ]]; then
+      log_msg "WARN" "Low battery runtime limit. Forcing brightness to $UPM_BRIGHTNESS_LOW_BATT."
+      upm_cmd_bright "$UPM_BRIGHTNESS_LOW_BATT" "$UPM_INVOKE_AUTO"
+    fi
+  fi
+
+  if [[ -n "$LAST_BATT_LEVEL" && "$HW_BATT_CAP" -ne "$LAST_BATT_LEVEL" ]]; then
     log_msg "DEBUG" "[Eval] Batt changed: $LAST_BATT_LEVEL -> $HW_BATT_CAP"
     for th in 50 20 10 5; do
-      if [ "$LAST_BATT_LEVEL" -gt "$th" ] && [ "$HW_BATT_CAP" -le "$th" ]; then
-        local hook_script="/opt/upm/hooks/upm_hook_batt_below_${th}.sh"
-        if [ -f "$hook_script" ]; then
+      if [[ "$LAST_BATT_LEVEL" -gt "$th" && "$HW_BATT_CAP" -le "$th" ]]; then
+        hook_script="${DIR_PATH_HOOKS}/upm_hook_batt_below_${th}.sh"
+        if [[ -f "$hook_script" ]]; then
           log_msg "INFO" "Triggering hook: batt_below_${th}"
           bash "$hook_script" &
         fi
-      elif [ "$LAST_BATT_LEVEL" -le "$th" ] && [ "$HW_BATT_CAP" -gt "$th" ]; then
-        local hook_script="/opt/upm/hooks/upm_hook_batt_above_${th}.sh"
-        if [ -f "$hook_script" ]; then
+      elif [[ "$LAST_BATT_LEVEL" -le "$th" && "$HW_BATT_CAP" -gt "$th" ]]; then
+        hook_script="${DIR_PATH_HOOKS}/upm_hook_batt_above_${th}.sh"
+        if [[ -f "$hook_script" ]]; then
           log_msg "INFO" "Triggering hook: batt_above_${th}"
           bash "$hook_script" &
         fi
@@ -975,7 +1062,7 @@ upm_evaluate_system_state() {
   calc_tgt=$(upm_decide_target_state \
     "$HW_BL_POWER" "$HW_HAS_EXT" "$HW_BATT_CAP" "$HW_IS_CHARGING")
 
-  if [ "$calc_tgt" != "none" ] && [ "$calc_tgt" != "$curr_tgt" ]; then
+  if [[ "$calc_tgt" != "none" && "$calc_tgt" != "$curr_tgt" ]]; then
     echo "$calc_tgt"
   else
     echo "none"
@@ -1015,20 +1102,20 @@ upm_apply_system_state() {
     sleep "$d_sec"
     log_msg "DEBUG" "[Debounce] Delay completed. Applying state."
 
-    if [ "$is_dry_run" = true ]; then
+    if [[ "$is_dry_run" == true ]]; then
       log_msg "WARN" "(DRY RUN) Applying CPU state: $target"
-      if [ "$target" = "$BATT_FREQ_MODE_POWER_SAVE" ]; then
+      if [[ "$target" == "$BATT_FREQ_MODE_POWER_SAVE" ]]; then
         upm_notify_user "(DRY RUN) Powersave mode (CPU minimum freq)"
-      elif [ "$target" = "$BATT_FREQ_MODE_NORMAL" ]; then
+      elif [[ "$target" == "$BATT_FREQ_MODE_NORMAL" ]]; then
         upm_notify_user "(DRY RUN) Normal mode (CPU dynamic freq)"
       fi
       exit 0
     fi
 
-    if [ "$target" = "$BATT_FREQ_MODE_POWER_SAVE" ]; then
-      upm_cmd_power "powersave"
-    elif [ "$target" = "$BATT_FREQ_MODE_NORMAL" ]; then
-      upm_cmd_power "balance"
+    if [[ "$target" == "$BATT_FREQ_MODE_POWER_SAVE" ]]; then
+      upm_cmd_power "$UPM_MODE_POWERSAVE" "$UPM_INVOKE_AUTO"
+    elif [[ "$target" == "$BATT_FREQ_MODE_NORMAL" ]]; then
+      upm_cmd_power "$UPM_MODE_BALANCE" "$UPM_INVOKE_AUTO"
     fi
   ) &
   TIMER_PID=$!
@@ -1079,6 +1166,7 @@ upm_monitor_battery() {
   BATT_FIFO_PATH="/run/upm/upm_events_$$.fifo"
 
   LAST_BATT_LEVEL=""
+  LAST_IS_CHARGING=""
   HW_BL_POWER="0"
   HW_HAS_EXT="false"
   HW_BATT_CAP="100"
@@ -1097,18 +1185,18 @@ upm_monitor_battery() {
   upm_check_and_fire_battery_hooks
 
   # Boot Pre-flight and persistence recovery
-  if [[ "$HW_BATT_CAP" -lt 30 ]] && [[ "$HW_IS_CHARGING" == "false" ]]; then
+  if [[ "$HW_BATT_CAP" -le "$UPM_BATT_CAP_LOW" && "$HW_IS_CHARGING" == "false" ]]; then
     log_msg "WARN" "Low battery on boot. Forcing powersave and low brightness."
-    upm_cmd_power "powersave"
-    upm_cmd_bright 2
+    upm_cmd_power "$UPM_MODE_POWERSAVE" "$UPM_INVOKE_AUTO"
+    upm_cmd_bright "$UPM_BRIGHTNESS_LOW_BATT" "$UPM_INVOKE_AUTO"
   else
-    if [[ -f "/var/lib/upm/power_manual_override" ]]; then
-      p_ov=$(cat "/var/lib/upm/power_manual_override" 2>/dev/null)
-      [[ -n "$p_ov" ]] && upm_cmd_power "$p_ov"
+    if [[ -f "$FILE_PATH_POWER_MANUAL_OVERRIDE" ]]; then
+      p_ov=$(cat "$FILE_PATH_POWER_MANUAL_OVERRIDE" 2>/dev/null)
+      [[ -n "$p_ov" ]] && upm_cmd_power "$p_ov" "$UPM_INVOKE_AUTO"
     fi
-    if [[ -f "/var/lib/upm/bright_manual_override" ]]; then
-      b_ov=$(cat "/var/lib/upm/bright_manual_override" 2>/dev/null)
-      [[ -n "$b_ov" ]] && upm_cmd_bright "$b_ov"
+    if [[ -f "$FILE_PATH_BRIGHT_MANUAL_OVERRIDE" ]]; then
+      b_ov=$(cat "$FILE_PATH_BRIGHT_MANUAL_OVERRIDE" 2>/dev/null)
+      [[ -n "$b_ov" ]] && upm_cmd_bright "$b_ov" "$UPM_INVOKE_AUTO"
     fi
   fi
 
@@ -1155,19 +1243,69 @@ upm_monitor_battery() {
 
 
 # ==============================================================================
-# print_help
+# _ensure_upm_state_dir
 #
-# Prints the help message showing usage and available commands.
+# Ensures that the UPM state directory exists.
 #
 # Globals:
 #   None
 # Arguments:
 #   None
 # Outputs:
-#   Writes help text to stdout.
+#   None
 # Returns:
 #   0 on success.
 # ==============================================================================
+_ensure_upm_state_dir() {
+  # Intent: Best-effort directory creation. Execution continues even if read-only
+  if ! mkdir -p "$DIR_PATH_UPM_STATE" 2>/dev/null; then
+    log_msg "ERROR" "Failed to create state directory: $DIR_PATH_UPM_STATE"
+  fi
+}
+
+# ==============================================================================
+# _upm_handle_manual_override
+#
+# Checks if an action is manual and handles low battery breakthrough.
+#
+# Globals:
+#   SYS_PATH_BATT
+# Arguments:
+#   $1 - is_auto: "auto" or "manual"
+#   $2 - cmd_type: "power" or "bright"
+# Outputs:
+#   Logs warning if breakthrough occurs.
+# Returns:
+#   0 on success.
+# ==============================================================================
+_upm_handle_manual_override() {
+  local is_auto="$1"
+  local cmd_type="$2"
+  if [[ "$is_auto" == "$UPM_INVOKE_MANUAL" ]]; then
+    local batt_cap is_charging status batt_path
+    _get_batt_path
+    batt_path="$SYS_PATH_BATT"
+    if [[ -n "$batt_path" && -f "$batt_path/capacity" ]]; then
+      batt_cap=$(cat "$batt_path/capacity" 2>/dev/null || printf '%s\n' "$UPM_BATT_CAP_FULL")
+      status=$(cat "$batt_path/status" 2>/dev/null)
+    else
+      batt_cap="$UPM_BATT_CAP_FULL"
+      status="$UPM_BATT_STATE_DISCHARGING"
+    fi
+    is_charging="false"
+    if [[ "$status" == *"$UPM_BATT_STATE_CHARGING"* ]]; then
+      is_charging="true"
+    fi
+    if [[ "$batt_cap" -le "$UPM_BATT_CAP_LOW" && "$is_charging" == "false" ]]; then
+      log_msg "WARN" "Emergency breakthrough: manual $cmd_type override."
+      _ensure_upm_state_dir
+      if ! touch "$FILE_PATH_LOW_BATT_BREAKTHROUGH" 2>/dev/null; then
+        log_msg "ERROR" "Failed to create low_battery_breakthrough flag"
+      fi
+    fi
+  fi
+}
+
 # ==============================================================================
 # upm_cmd_power
 #
@@ -1178,6 +1316,7 @@ upm_monitor_battery() {
 #   HOOK_FREQ_POWERSAVE, HOOK_FREQ_RESTORE
 # Arguments:
 #   $1 - target: 'powersave' or 'balance'.
+#   $2 - is_auto: 'auto' or 'manual' (default: 'manual').
 # Outputs:
 #   None
 # Returns:
@@ -1185,27 +1324,38 @@ upm_monitor_battery() {
 # ==============================================================================
 upm_cmd_power() {
   local target="$1"
-  local flag_file="/var/lib/upm/power_manual_override"
+  local is_auto="${2:-$UPM_INVOKE_MANUAL}"
+  local flag_file="$FILE_PATH_POWER_MANUAL_OVERRIDE"
   local hw_max
-  # Best effort directory creation.
-  mkdir -p /var/lib/upm 2>/dev/null || true
-  if [[ "$target" == "powersave" ]]; then
+  _upm_handle_manual_override "$is_auto" "power"
+  _ensure_upm_state_dir
+  if [[ "$target" == "$UPM_MODE_POWERSAVE" ]]; then
     log_msg "INFO" "Setting CPU power mode to powersave (1.5GHz)"
     # Best effort sysfs writes.
-    printf '%s\n' "1500000" \
-      > "$DIR_PATH_CPU_POLICY/scaling_max_freq" 2>/dev/null || true
-    printf '%s\n' "powersave" > "$flag_file" 2>/dev/null || true
+    if ! { printf '%s\n' "$UPM_CPU_FREQ_POWERSAVE" \
+      > "$DIR_PATH_CPU_POLICY/scaling_max_freq"; } 2>/dev/null; then
+      log_msg "ERROR" "Failed to set powersave scaling_max_freq"
+    fi
+    if ! { printf '%s\n' "$UPM_MODE_POWERSAVE" > "$flag_file"; } 2>/dev/null; then
+      log_msg "ERROR" "Failed to write power_manual_override flag"
+    fi
     bash "$HOOK_FREQ_POWERSAVE" &
-  elif [[ "$target" == "balance" ]]; then
+  elif [[ "$target" == "$UPM_MODE_BALANCE" ]]; then
     log_msg "INFO" "Setting CPU power mode to balance (2.4GHz)"
     hw_max=$(cat "$DIR_PATH_CPU_POLICY/cpuinfo_max_freq" 2>/dev/null) || true
-    [[ -z "$hw_max" ]] && hw_max="2400000"
+    [[ -z "$hw_max" ]] && hw_max="$UPM_CPU_FREQ_MAX"
     # Best effort sysfs writes.
-    printf '%s\n' "$hw_max" \
-      > "$DIR_PATH_CPU_POLICY/scaling_max_freq" 2>/dev/null || true
-    printf '%s\n' "ondemand" \
-      > "$DIR_PATH_CPU_POLICY/scaling_governor" 2>/dev/null || true
-    printf '%s\n' "balance" > "$flag_file" 2>/dev/null || true
+    if ! { printf '%s\n' "$hw_max" \
+      > "$DIR_PATH_CPU_POLICY/scaling_max_freq"; } 2>/dev/null; then
+      log_msg "ERROR" "Failed to set balance scaling_max_freq"
+    fi
+    if ! { printf '%s\n' "$UPM_GOV_ONDEMAND" \
+      > "$DIR_PATH_CPU_POLICY/scaling_governor"; } 2>/dev/null; then
+      log_msg "ERROR" "Failed to set scaling_governor to ondemand"
+    fi
+    if ! { printf '%s\n' "$UPM_MODE_BALANCE" > "$flag_file"; } 2>/dev/null; then
+      log_msg "ERROR" "Failed to write power_manual_override flag"
+    fi
     bash "$HOOK_FREQ_RESTORE" &
   else
     log_msg "ERROR" "Invalid power mode: $target. Use 'powersave' or 'balance'."
@@ -1222,6 +1372,7 @@ upm_cmd_power() {
 #   SYS_PATH_BACKLIGHT
 # Arguments:
 #   $1 - target: 1-9, up, or down.
+#   $2 - is_auto: 'auto' or 'manual' (default: 'manual').
 # Outputs:
 #   None
 # Returns:
@@ -1229,10 +1380,11 @@ upm_cmd_power() {
 # ==============================================================================
 upm_cmd_bright() {
   local target="$1"
-  local flag_file="/var/lib/upm/bright_manual_override"
+  local is_auto="${2:-$UPM_INVOKE_MANUAL}"
+  local flag_file="$FILE_PATH_BRIGHT_MANUAL_OVERRIDE"
   local bl_path max_b cur_b new_b
-  # Best effort directory creation.
-  mkdir -p /var/lib/upm 2>/dev/null || true
+  _upm_handle_manual_override "$is_auto" "bright"
+  _ensure_upm_state_dir
   _get_backlight_path
   bl_path="$SYS_PATH_BACKLIGHT"
   if [[ -z "$bl_path" ]]; then
@@ -1240,7 +1392,7 @@ upm_cmd_bright() {
     return 1
   fi
   max_b=$(cat "$bl_path/max_brightness" 2>/dev/null || printf '%s\n' "9")
-  cur_b=$(cat "$bl_path/brightness" 2>/dev/null || printf '%s\n' "5")
+  cur_b=$(_get_current_brightness)
   new_b="$cur_b"
 
   if [[ "$target" == "up" ]]; then
@@ -1262,10 +1414,28 @@ upm_cmd_bright() {
 
   log_msg "INFO" "Setting brightness to $new_b"
   # Best effort sysfs writes.
-  printf '%s\n' "$new_b" > "$bl_path/brightness" 2>/dev/null || true
-  printf '%s\n' "$new_b" > "$flag_file" 2>/dev/null || true
+  if ! { printf '%s\n' "$new_b" > "$bl_path/brightness"; } 2>/dev/null; then
+    log_msg "ERROR" "Failed to apply brightness to $bl_path/brightness"
+  fi
+  if ! { printf '%s\n' "$new_b" > "$flag_file"; } 2>/dev/null; then
+    log_msg "ERROR" "Failed to write bright_manual_override flag"
+  fi
 }
 
+# ==============================================================================
+# print_help
+#
+# Prints the help message showing usage and available commands.
+#
+# Globals:
+#   None
+# Arguments:
+#   None
+# Outputs:
+#   Writes help text to stdout.
+# Returns:
+#   0 on success.
+# ==============================================================================
 print_help() {
 
   upm_version
