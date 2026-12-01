@@ -12,10 +12,11 @@ HAS_USM="false"
 
 if [ "$HAS_USM" != "true" ]; then
   if [ -d "uConsole-Screen-Manager" ]; then
-    cd uConsole-Screen-Manager && git pull
+    cd uConsole-Screen-Manager || exit 1
+    git pull
   else
     git clone https://github.com/uConsole-Labs/uConsole-Screen-Manager.git
-    cd uConsole-Screen-Manager
+    cd uConsole-Screen-Manager || exit 1
   fi
   ./install.sh
 fi

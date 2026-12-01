@@ -28,9 +28,12 @@ readonly BATT_FREQ_MODE_NORMAL="normal"
 readonly BATT_FREQ_MODE_POWER_SAVE="powersave"
 
 readonly DIR_PATH_UPM_STATE="/var/lib/upm"
-readonly FILE_PATH_POWER_MANUAL_OVERRIDE="${DIR_PATH_UPM_STATE}/power_manual_override"
-readonly FILE_PATH_BRIGHT_MANUAL_OVERRIDE="${DIR_PATH_UPM_STATE}/bright_manual_override"
-readonly FILE_PATH_LOW_BATT_BREAKTHROUGH="${DIR_PATH_UPM_STATE}/low_battery_breakthrough"
+readonly FILE_PATH_POWER_MANUAL_OVERRIDE=\
+"${DIR_PATH_UPM_STATE}/power_manual_override"
+readonly FILE_PATH_BRIGHT_MANUAL_OVERRIDE=\
+"${DIR_PATH_UPM_STATE}/bright_manual_override"
+readonly FILE_PATH_LOW_BATT_BREAKTHROUGH=\
+"${DIR_PATH_UPM_STATE}/low_battery_breakthrough"
 
 readonly UPM_MODE_POWERSAVE="powersave"
 readonly UPM_MODE_BALANCE="balance"
@@ -103,18 +106,20 @@ upm_decide_target_state() {
 
   local cond_powersave="false"
   if [[ "$is_charging" == "false" ]]; then
-    if [[ "$bl_power_val" == "$UPM_BL_POWER_OFF" && "$has_ext" == "false" ]]; then
+    if [[ "$bl_power_val" == "$UPM_BL_POWER_OFF" \
+       && "$has_ext" == "false" ]]; then
       cond_powersave="true"
-    elif [[ "$batt_cap" -le "$UPM_BATT_CAP_LOW" && "$is_break" == "false" ]]; then
+    elif [[ "$batt_cap" -le "$UPM_BATT_CAP_LOW" \
+         && "$is_break" == "false" ]]; then
       cond_powersave="true"
     fi
   fi
 
   local cond_restore="false"
   if [[ "$cond_powersave" == "false" ]]; then
-    if [[ ( "$bl_power_val" != "$UPM_BL_POWER_OFF" || "$has_ext" == "true" ) && \
-          ( "$batt_cap" -ge "$UPM_BATT_CAP_LOW" || "$is_break" == "true" ) ]] || \
-       [[ "$is_charging" == "true" ]]; then
+    if [[ ( "$bl_power_val" != "$UPM_BL_POWER_OFF" || "$has_ext" == "true" ) \
+       && ( "$batt_cap" -ge "$UPM_BATT_CAP_LOW" || "$is_break" == "true" ) ]] \
+       || [[ "$is_charging" == "true" ]]; then
       cond_restore="true"
     fi
   fi
@@ -423,7 +428,8 @@ upm_restart() {
 #   0 on success.
 # ==============================================================================
 upm_enable_debug_msg() {
-  sudo sed -i 's/^UPM_ENABLE_DEBUG=.*/UPM_ENABLE_DEBUG="true"/' "$FILE_PATH_CONF"
+  sudo sed -i 's/^UPM_ENABLE_DEBUG=.*/UPM_ENABLE_DEBUG="true"/' \
+    "$FILE_PATH_CONF"
   log_msg "INFO" "Debug messages enabled."
 }
 
@@ -442,7 +448,8 @@ upm_enable_debug_msg() {
 #   0 on success.
 # ==============================================================================
 upm_disable_debug_msg() {
-  sudo sed -i 's/^UPM_ENABLE_DEBUG=.*/UPM_ENABLE_DEBUG="false"/' "$FILE_PATH_CONF"
+  sudo sed -i 's/^UPM_ENABLE_DEBUG=.*/UPM_ENABLE_DEBUG="false"/' \
+    "$FILE_PATH_CONF"
   log_msg "INFO" "Debug messages disabled."
 }
 
@@ -481,7 +488,8 @@ upm_set_time() {
     log_msg "WARN" "Maximum time is 30 seconds. Setting to 30."
     new_time=30
   fi
-  sudo sed -i "s/^UPM_LONG_PRESS_SEC=.*/UPM_LONG_PRESS_SEC=$new_time/" "$FILE_PATH_CONF"
+  sudo sed -i "s/^UPM_LONG_PRESS_SEC=.*/UPM_LONG_PRESS_SEC=$new_time/" \
+    "$FILE_PATH_CONF"
   log_msg "INFO" "Long press time set to $new_time seconds."
 
   if sudo systemctl is-active --quiet "$SERVICE_POWER" || \
@@ -996,7 +1004,8 @@ _get_current_brightness() {
 upm_check_and_fire_battery_hooks() {
   local cur_b hook_script
 
-  if [[ -n "$LAST_IS_CHARGING" && "$HW_IS_CHARGING" != "$LAST_IS_CHARGING" ]]; then
+  if [[ -n "$LAST_IS_CHARGING" \
+     && "$HW_IS_CHARGING" != "$LAST_IS_CHARGING" ]]; then
     log_msg "DEBUG" \
       "[Eval] Charging changed: $LAST_IS_CHARGING -> $HW_IS_CHARGING"
     if [[ "$HW_IS_CHARGING" == "true" ]]; then
@@ -1005,18 +1014,21 @@ upm_check_and_fire_battery_hooks() {
       fi
       cur_b=$(_get_current_brightness)
       if [[ "$cur_b" -lt "$UPM_BRIGHTNESS_DEFAULT" ]]; then
-        log_msg "INFO" "Charging detected, bumping brightness to $UPM_BRIGHTNESS_DEFAULT."
+        log_msg "INFO" \
+          "Charging detected, bumping brightness to $UPM_BRIGHTNESS_DEFAULT."
         upm_cmd_bright "$UPM_BRIGHTNESS_DEFAULT" "$UPM_INVOKE_AUTO"
       fi
     fi
   fi
   LAST_IS_CHARGING="$HW_IS_CHARGING"
 
-  if [[ "$HW_BATT_CAP" -le "$UPM_BATT_CAP_LOW" && "$HW_IS_CHARGING" == "false" && \
-        ! -f "$FILE_PATH_LOW_BATT_BREAKTHROUGH" ]]; then
+  if [[ "$HW_BATT_CAP" -le "$UPM_BATT_CAP_LOW" \
+     && "$HW_IS_CHARGING" == "false" \
+     && ! -f "$FILE_PATH_LOW_BATT_BREAKTHROUGH" ]]; then
     cur_b=$(_get_current_brightness)
     if [[ "$cur_b" -gt "$UPM_BRIGHTNESS_LOW_BATT" ]]; then
-      log_msg "WARN" "Low battery runtime limit. Forcing brightness to $UPM_BRIGHTNESS_LOW_BATT."
+      log_msg "WARN" \
+        "Low battery limit. Forcing brightness to $UPM_BRIGHTNESS_LOW_BATT."
       upm_cmd_bright "$UPM_BRIGHTNESS_LOW_BATT" "$UPM_INVOKE_AUTO"
     fi
   fi
@@ -1138,7 +1150,8 @@ upm_apply_system_state() {
 #   BATT_FREQ_MODE_NORMAL
 #   UPM_ENABLE_DEBUG
 #   FILE_PATH_BATTERY_LOCK
-#   LAST_BATT_LEVEL, HW_BL_POWER, HW_HAS_EXT, HW_BATT_CAP, HW_IS_CHARGING, BATT_FIFO_PATH
+#   LAST_BATT_LEVEL, HW_BL_POWER, HW_HAS_EXT, HW_BATT_CAP, HW_IS_CHARGING
+#   BATT_FIFO_PATH
 # Arguments:
 #   $1 - is_dry_run: True to simulate CPU frequency adjustments.
 # Outputs:
@@ -1193,7 +1206,8 @@ upm_monitor_battery() {
   upm_check_and_fire_battery_hooks
 
   # Boot Pre-flight and persistence recovery
-  if [[ "$HW_BATT_CAP" -le "$UPM_BATT_CAP_LOW" && "$HW_IS_CHARGING" == "false" ]]; then
+  if [[ "$HW_BATT_CAP" -le "$UPM_BATT_CAP_LOW" \
+     && "$HW_IS_CHARGING" == "false" ]]; then
     log_msg "WARN" "Low battery on boot. Forcing powersave and low brightness."
     upm_cmd_power "$UPM_MODE_POWERSAVE" "$UPM_INVOKE_AUTO"
     upm_cmd_bright "$UPM_BRIGHTNESS_LOW_BATT" "$UPM_INVOKE_AUTO"
@@ -1223,7 +1237,8 @@ upm_monitor_battery() {
   _get_backlight_path
   bl_path="$SYS_PATH_BACKLIGHT"
   if [ -n "$bl_path" ] && command -v inotifywait >/dev/null 2>&1; then
-    inotifywait -m -e modify "$bl_path/bl_power" > "$BATT_FIFO_PATH" 2>/dev/null &
+    inotifywait -m -e modify "$bl_path/bl_power" \
+      > "$BATT_FIFO_PATH" 2>/dev/null &
     BATT_INOTIFY_PID=$!
   fi
 
@@ -1314,7 +1329,7 @@ _run_hook() {
 #   0 on success.
 # ==============================================================================
 _ensure_upm_state_dir() {
-  # Intent: Best-effort directory creation. Execution continues even if read-only
+  # Intent: Best-effort dir creation; continue even if read-only.
   if ! mkdir -p "$DIR_PATH_UPM_STATE" 2>/dev/null; then
     log_msg "ERROR" "Failed to create state directory: $DIR_PATH_UPM_STATE"
   fi
@@ -1343,7 +1358,8 @@ _upm_handle_manual_override() {
     _get_batt_path
     batt_path="$SYS_PATH_BATT"
     if [[ -n "$batt_path" && -f "$batt_path/capacity" ]]; then
-      batt_cap=$(cat "$batt_path/capacity" 2>/dev/null || printf '%s\n' "$UPM_BATT_CAP_FULL")
+      batt_cap=$(cat "$batt_path/capacity" 2>/dev/null \
+        || printf '%s\n' "$UPM_BATT_CAP_FULL")
       status=$(cat "$batt_path/status" 2>/dev/null)
     else
       batt_cap="$UPM_BATT_CAP_FULL"
@@ -1354,7 +1370,8 @@ _upm_handle_manual_override() {
        || "$status" == "$UPM_BATT_STATE_FULL" ]]; then
       is_charging="true"
     fi
-    if [[ "$batt_cap" -le "$UPM_BATT_CAP_LOW" && "$is_charging" == "false" ]]; then
+    if [[ "$batt_cap" -le "$UPM_BATT_CAP_LOW" \
+       && "$is_charging" == "false" ]]; then
       log_msg "WARN" "Emergency breakthrough: manual $cmd_type override."
       _ensure_upm_state_dir
       if ! touch "$FILE_PATH_LOW_BATT_BREAKTHROUGH" 2>/dev/null; then
@@ -1557,7 +1574,8 @@ main() {
     # Backward compatibility for old configs
     UPM_ENABLE_DEBUG="${UPM_ENABLE_DEBUG:-${ENABLE_DEBUG:-}}"
     UPM_LONG_PRESS_SEC="${UPM_LONG_PRESS_SEC:-${LONG_PRESS_SEC:-}}"
-    UPM_BATT_STATE_DEBOUNCE_SEC="${UPM_BATT_STATE_DEBOUNCE_SEC:-${BATT_STATE_DEBOUNCE_SEC:-}}"
+    local old_db="${BATT_STATE_DEBOUNCE_SEC:-}"
+    UPM_BATT_STATE_DEBOUNCE_SEC="${UPM_BATT_STATE_DEBOUNCE_SEC:-$old_db}"
   fi
 
   if ! [[ "$UPM_LONG_PRESS_SEC" =~ ^[0-9]+$ ]]; then
