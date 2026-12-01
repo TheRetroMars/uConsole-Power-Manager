@@ -46,6 +46,7 @@ readonly UPM_BL_POWER_OFF="4"
 readonly UPM_BATT_CAP_FULL="100"
 readonly UPM_BATT_CAP_LOW="30"
 readonly UPM_BATT_STATE_CHARGING="Charging"
+readonly UPM_BATT_STATE_FULL="Full"
 readonly UPM_BATT_STATE_DISCHARGING="Discharging"
 
 readonly UPM_INVOKE_MANUAL="manual"
@@ -195,6 +196,7 @@ upm_kill_timer_safely() {
     if [ "$ppid" = "$$" ]; then
       log_msg "DEBUG" "Killing active timer subshell (PID: $TIMER_PID)"
       kill "$TIMER_PID" 2>/dev/null
+      wait "$TIMER_PID" 2>/dev/null
     fi
     TIMER_PID=""
   fi
@@ -620,7 +622,7 @@ upm_backlight_flash() {
     echo "$orig_fb" > "$FB_PATH/blank" 2>/dev/null
     echo "$orig_bl" > "$BL_PATH/bl_power" 2>/dev/null
     exit 0
-  ' SIGTERM
+  ' SIGTERM SIGINT
 
   log_msg "INFO" "Flashing backlight via blank & bl_power..."
   for _ in {1..3}; do
@@ -832,7 +834,7 @@ upm_monitor_power_key() {
         if [ "$is_dry_run" = true ]; then
           log_msg "WARN" "(DRY RUN) 2s hold hook triggered."
         else
-          bash "$HOOK_HOLD_2S" &
+          _run_hook "$HOOK_HOLD_2S"
         fi
 
         log_msg "DEBUG" "[Timer] Waiting 3s for HOOK_HOLD_5S..."
@@ -841,7 +843,7 @@ upm_monitor_power_key() {
         if [ "$is_dry_run" = true ]; then
           log_msg "WARN" "(DRY RUN) 5s hold hook triggered."
         else
-          bash "$HOOK_HOLD_5S" &
+          _run_hook "$HOOK_HOLD_5S"
         fi
 
         local remaining=$((UPM_LONG_PRESS_SEC - 5))
@@ -853,7 +855,7 @@ upm_monitor_power_key() {
           log_msg "WARN" "(DRY RUN) Mocking shutdown!"
         else
           log_msg "WARN" "Triggering software shutdown hook!"
-          bash "$HOOK_HOLD_10S" &
+          _run_hook "$HOOK_HOLD_10S"
         fi
       ) &
       TIMER_PID=$!
@@ -877,7 +879,7 @@ upm_monitor_power_key() {
             log_msg "WARN" "(DRY RUN) Short press hook triggered."
           else
             log_msg "INFO" "Short press detected. Triggering hook."
-            bash "$HOOK_SHORT_PRESS" &
+            _run_hook "$HOOK_SHORT_PRESS"
           fi
           last_short_press=$now
         else
@@ -940,7 +942,8 @@ upm_read_hardware_sensors() {
   fi
 
   HW_IS_CHARGING="false"
-  if [ "$batt_status" = "Charging" ] || [ "$batt_status" = "Full" ]; then
+  if [ "$batt_status" = "$UPM_BATT_STATE_CHARGING" ] \
+     || [ "$batt_status" = "$UPM_BATT_STATE_FULL" ]; then
     HW_IS_CHARGING="true"
   fi
 
@@ -1021,18 +1024,16 @@ upm_check_and_fire_battery_hooks() {
   if [[ -n "$LAST_BATT_LEVEL" && "$HW_BATT_CAP" -ne "$LAST_BATT_LEVEL" ]]; then
     log_msg "DEBUG" "[Eval] Batt changed: $LAST_BATT_LEVEL -> $HW_BATT_CAP"
     for th in 50 20 10 5; do
-      if [[ "$LAST_BATT_LEVEL" -gt "$th" && "$HW_BATT_CAP" -le "$th" ]]; then
+      if [[ "$LAST_BATT_LEVEL" -gt "$th" \
+         && "$HW_BATT_CAP" -le "$th" ]]; then
         hook_script="${DIR_PATH_HOOKS}/upm_hook_batt_below_${th}.sh"
-        if [[ -f "$hook_script" ]]; then
-          log_msg "INFO" "Triggering hook: batt_below_${th}"
-          bash "$hook_script" &
-        fi
-      elif [[ "$LAST_BATT_LEVEL" -le "$th" && "$HW_BATT_CAP" -gt "$th" ]]; then
+        log_msg "INFO" "Triggering hook: batt_below_${th}"
+        _run_hook "$hook_script"
+      elif [[ "$LAST_BATT_LEVEL" -le "$th" \
+           && "$HW_BATT_CAP" -gt "$th" ]]; then
         hook_script="${DIR_PATH_HOOKS}/upm_hook_batt_above_${th}.sh"
-        if [[ -f "$hook_script" ]]; then
-          log_msg "INFO" "Triggering hook: batt_above_${th}"
-          bash "$hook_script" &
-        fi
+        log_msg "INFO" "Triggering hook: batt_above_${th}"
+        _run_hook "$hook_script"
       fi
     done
   fi
@@ -1095,11 +1096,18 @@ upm_apply_system_state() {
   upm_kill_timer_safely
 
   (
+    trap 'exit 0' SIGTERM SIGINT
     # Debounce: Wait before applying to prevent thrashing from rapid
     # state changes (e.g. plugging/unplugging).
     local d_sec="$UPM_BATT_STATE_DEBOUNCE_SEC"
-    log_msg "INFO" "[Debounce] Delaying state ($target) for ${d_sec}s..."
+    log_msg "INFO" \
+      "[Debounce] Delaying state ($target) for ${d_sec}s..."
     sleep "$d_sec"
+    # Verify parent is still alive to prevent orphan execution
+    if ! kill -0 "$PPID" 2>/dev/null; then
+      log_msg "DEBUG" "[Debounce] Parent gone. Aborting."
+      exit 0
+    fi
     log_msg "DEBUG" "[Debounce] Delay completed. Applying state."
 
     if [[ "$is_dry_run" == true ]]; then
@@ -1243,6 +1251,55 @@ upm_monitor_battery() {
 
 
 # ==============================================================================
+# _atomic_write_flag
+#
+# Atomically writes a value to a flag file using write+rename.
+#
+# Arguments:
+#   $1 - file: Target file path.
+#   $2 - value: Value to write.
+# Outputs:
+#   Logs error if the write fails.
+# Returns:
+#   0 on success.
+# ==============================================================================
+_atomic_write_flag() {
+  local file="$1"
+  local value="$2"
+  local tmp="${file}.tmp.$$"
+  if ! { printf '%s\n' "$value" > "$tmp" \
+    && mv -f "$tmp" "$file"; }; then
+    log_msg "ERROR" "Failed to write flag: $file"
+    rm -f "$tmp" 2>/dev/null
+  fi
+}
+
+# ==============================================================================
+# _run_hook
+#
+# Executes a hook script with safety checks and timeout.
+#
+# Arguments:
+#   $1 - hook_path: Path to the hook script.
+# Outputs:
+#   Logs debug/warn messages for missing or non-executable hooks.
+# Returns:
+#   0 on success.
+# ==============================================================================
+_run_hook() {
+  local hook_path="$1"
+  if [[ ! -f "$hook_path" ]]; then
+    log_msg "DEBUG" "Hook not found, skipping: $hook_path"
+    return 0
+  fi
+  if [[ ! -x "$hook_path" ]]; then
+    log_msg "WARN" "Hook not executable: $hook_path"
+    return 0
+  fi
+  timeout 30 bash "$hook_path" &
+}
+
+# ==============================================================================
 # _ensure_upm_state_dir
 #
 # Ensures that the UPM state directory exists.
@@ -1293,7 +1350,8 @@ _upm_handle_manual_override() {
       status="$UPM_BATT_STATE_DISCHARGING"
     fi
     is_charging="false"
-    if [[ "$status" == *"$UPM_BATT_STATE_CHARGING"* ]]; then
+    if [[ "$status" == "$UPM_BATT_STATE_CHARGING" \
+       || "$status" == "$UPM_BATT_STATE_FULL" ]]; then
       is_charging="true"
     fi
     if [[ "$batt_cap" -le "$UPM_BATT_CAP_LOW" && "$is_charging" == "false" ]]; then
@@ -1336,10 +1394,10 @@ upm_cmd_power() {
       > "$DIR_PATH_CPU_POLICY/scaling_max_freq"; } 2>/dev/null; then
       log_msg "ERROR" "Failed to set powersave scaling_max_freq"
     fi
-    if ! { printf '%s\n' "$UPM_MODE_POWERSAVE" > "$flag_file"; } 2>/dev/null; then
-      log_msg "ERROR" "Failed to write power_manual_override flag"
+    if [[ "$is_auto" == "$UPM_INVOKE_MANUAL" ]]; then
+      _atomic_write_flag "$flag_file" "$UPM_MODE_POWERSAVE"
     fi
-    bash "$HOOK_FREQ_POWERSAVE" &
+    _run_hook "$HOOK_FREQ_POWERSAVE"
   elif [[ "$target" == "$UPM_MODE_BALANCE" ]]; then
     log_msg "INFO" "Setting CPU power mode to balance (2.4GHz)"
     hw_max=$(cat "$DIR_PATH_CPU_POLICY/cpuinfo_max_freq" 2>/dev/null) || true
@@ -1353,10 +1411,10 @@ upm_cmd_power() {
       > "$DIR_PATH_CPU_POLICY/scaling_governor"; } 2>/dev/null; then
       log_msg "ERROR" "Failed to set scaling_governor to ondemand"
     fi
-    if ! { printf '%s\n' "$UPM_MODE_BALANCE" > "$flag_file"; } 2>/dev/null; then
-      log_msg "ERROR" "Failed to write power_manual_override flag"
+    if [[ "$is_auto" == "$UPM_INVOKE_MANUAL" ]]; then
+      _atomic_write_flag "$flag_file" "$UPM_MODE_BALANCE"
     fi
-    bash "$HOOK_FREQ_RESTORE" &
+    _run_hook "$HOOK_FREQ_RESTORE"
   else
     log_msg "ERROR" "Invalid power mode: $target. Use 'powersave' or 'balance'."
     return 1
@@ -1408,8 +1466,10 @@ upm_cmd_bright() {
 
   if [[ "$new_b" -gt "$max_b" ]]; then
     new_b="$max_b"
+    log_msg "INFO" "Brightness clamped to maximum ($max_b)"
   elif [[ "$new_b" -lt 1 ]]; then
     new_b=1
+    log_msg "INFO" "Brightness clamped to minimum (1)"
   fi
 
   log_msg "INFO" "Setting brightness to $new_b"
@@ -1417,8 +1477,8 @@ upm_cmd_bright() {
   if ! { printf '%s\n' "$new_b" > "$bl_path/brightness"; } 2>/dev/null; then
     log_msg "ERROR" "Failed to apply brightness to $bl_path/brightness"
   fi
-  if ! { printf '%s\n' "$new_b" > "$flag_file"; } 2>/dev/null; then
-    log_msg "ERROR" "Failed to write bright_manual_override flag"
+  if [[ "$is_auto" == "$UPM_INVOKE_MANUAL" ]]; then
+    _atomic_write_flag "$flag_file" "$new_b"
   fi
 }
 

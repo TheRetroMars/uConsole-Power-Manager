@@ -35,7 +35,7 @@ check_dependencies() {
   then
     echo "Missing dependencies: evtest, i2c-tools, inotify-tools,"
     echo "mako-notifier, and/or libnotify-bin."
-    read -p "Do you want to install them via apt-get now? [Y/n] " do_apt
+    read -r -p "Do you want to install them via apt-get now? [Y/n] " do_apt
     if [[ ! "$do_apt" =~ ^[Nn]$ ]]; then
       apt-get update
       apt-get install evtest i2c-tools inotify-tools mako-notifier libnotify-bin
@@ -97,7 +97,8 @@ check_device_locks() {
   fi
 
   if ! systemctl is-active --quiet upm_power_key_monitor.service; then
-    local err_msg="$(date '+%Y-%m-%d %H:%M:%S') [UPM] [ERROR] "
+    local err_msg
+    err_msg="$(date '+%Y-%m-%d %H:%M:%S') [UPM] [ERROR] "
     err_msg+="Input device is locked by an unknown program (EVIOCGRAB)."
     echo "$err_msg"
     echo "Installation aborted."
@@ -107,7 +108,7 @@ check_device_locks() {
   echo \
     "[UPM] [WARNING] Input device is locked by upm_power_key_monitor.service."
 
-  read -p \
+  read -r -p \
     "Do you want to stop the service to continue installation? [Y/n]" do_stop
 
   if [[ "$do_stop" =~ ^[Nn]$ ]]; then
@@ -161,12 +162,36 @@ EOF
 install_files() {
   echo "Installing files..."
   mkdir -p /etc/upm
-  cp conf/upm.conf /etc/upm/upm.conf
+  if [ ! -f /etc/upm/upm.conf ]; then
+    cp conf/upm.conf /etc/upm/upm.conf
+  else
+    echo "Keeping existing /etc/upm/upm.conf"
+    echo "(new version saved as upm.conf.new)"
+    cp conf/upm.conf /etc/upm/upm.conf.new
+  fi
 
   mkdir -p /opt/upm/hooks
   cp VERSION /opt/upm/upm.version
-  cp src/hooks/upm_hook_*.sh /opt/upm/hooks/
-  chmod +x /opt/upm/hooks/*.sh
+  for hook in src/hooks/upm_hook_*.sh; do
+    local dest
+    dest="/opt/upm/hooks/$(basename "$hook")"
+    if [ -f "$dest" ]; then
+      if ! diff -q "$hook" "$dest" >/dev/null 2>&1; then
+        echo ""
+        echo "Hook file differs: $(basename "$hook")"
+        diff --color=auto "$dest" "$hook" 2>/dev/null \
+          || true
+        read -r -p "Overwrite with new version? [y/N] " \
+          do_overwrite
+        if [[ ! "$do_overwrite" =~ ^[Yy]$ ]]; then
+          echo "Skipped: $(basename "$hook")"
+          continue
+        fi
+      fi
+    fi
+    cp "$hook" "$dest"
+    chmod +x "$dest"
+  done
 
   cp src/upm-cli.sh /usr/local/bin/upm
   chmod +x /usr/local/bin/upm
@@ -177,7 +202,8 @@ install_files() {
     mkdir -p "$user_home/.local/fakebin"
     cp src/fakebin/grep "$user_home/.local/fakebin/grep"
     chmod +x "$user_home/.local/fakebin/grep"
-    chown -R "$SUDO_USER:$SUDO_USER" "$user_home/.local/fakebin"
+    chown -R "$SUDO_USER:$SUDO_USER" \
+      "$user_home/.local/fakebin"
   fi
 }
 
@@ -219,7 +245,8 @@ EOF
 install_usm() {
   echo "Installing USM helper..."
   if [ -n "$SUDO_USER" ]; then
-    local target_uid=$(id -u "$SUDO_USER")
+    local target_uid
+    target_uid=$(id -u "$SUDO_USER")
     sudo -u "$SUDO_USER" \
       XDG_RUNTIME_DIR="/run/user/$target_uid" \
       DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$target_uid/bus" \
@@ -233,7 +260,7 @@ prompt_start() {
   echo ""
   echo "Installation complete!"
   echo "The service is enabled to auto-start on boot."
-  read -p "Do you want to START the service right now? [y/N] " do_start
+  read -r -p "Do you want to START the service right now? [y/N] " do_start
   if [[ "$do_start" =~ ^[Yy]$ ]]; then
     echo "Starting background service..."
     /usr/local/bin/upm start

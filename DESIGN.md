@@ -153,6 +153,34 @@ To show desktop notifications (like in dry-run mode), the system uses a special
 method (`upm_notify_user`). It finds your user ID and the Wayland DBUS address,
 and uses `sudo -u` to send the notification to your screen safely.
 
+### 1.7 fakebin/grep Workaround
+
+#### Purpose
+
+The `pishutdown` tool scans for HID keyboard devices at startup using
+`grep -q "Human Interface Device.*Keyboard"`. On the uConsole hardware, this
+detection logic can cause `pishutdown` to refuse to start.
+
+#### Implementation
+
+During installation, a fake `grep` script is placed in the user's
+`~/.local/fakebin/` directory. When it detects the specific pattern
+(`-q Human Interface Device.*Keyboard`), it returns exit 0 immediately.
+All other invocations are delegated to the system `/bin/grep`.
+
+`upm_hook_hold_2s.sh` uses `PATH="$USER_HOME/.local/fakebin:$PATH"` to
+prioritize this fake grep over the system grep, but only within the
+`pishutdown` execution environment.
+
+#### Known Limitations
+
+- This is a PATH injection workaround that may affect other `grep` calls
+  in the same shell environment
+- If `pishutdown` updates its detection pattern, this workaround will
+  silently break
+- Long-term, consider fixing upstream in `pishutdown` or replacing with
+  a wrapper script
+
 ---
 
 # 中文版說明 (Traditional Chinese)
@@ -297,3 +325,26 @@ and uses `sudo -u` to send the notification to your screen safely.
 背景服務是使用 `root` 權限執行的，通常無法直接與你的桌面溝通。為了顯示桌面
 通知，系統使用了一個特別的方法 (`upm_notify_user`)。它會找出你的使用者 ID
 與 Wayland 的 DBUS 位址，並安全地傳送通知到你的螢幕上。
+
+### 1.7 fakebin/grep 繞過機制
+
+#### 目的
+
+`pishutdown` 工具在啟動時會透過
+`grep -q "Human Interface Device.*Keyboard"` 掃描系統中的 HID 鍵盤裝置。
+在 uConsole 的硬體環境中，此偵測邏輯可能導致 `pishutdown` 誤判而拒絕啟動。
+
+#### 實作方式
+
+安裝時會在使用者的 `~/.local/fakebin/` 目錄放置一個偽裝的 `grep` 腳本，
+當偵測到特定 pattern (`-q Human Interface Device.*Keyboard`) 時直接回傳
+exit 0，其餘情況則委託給系統 `/bin/grep`。
+
+`upm_hook_hold_2s.sh` 透過 `PATH="$USER_HOME/.local/fakebin:$PATH"` 將此
+偽裝 grep 優先於系統 grep，僅在 `pishutdown` 的執行環境中生效。
+
+#### 已知限制
+
+- 此為 PATH 注入 workaround，可能影響同一環境中其他 grep 呼叫
+- 若 `pishutdown` 更新偵測 pattern，此 workaround 會無聲失效
+- 長期應考慮在 `pishutdown` 上游修復或改用 wrapper 腳本替代
