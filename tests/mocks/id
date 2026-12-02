@@ -1,0 +1,13 @@
+#!/bin/bash
+set -euo pipefail
+
+printf 'id %s\n' "$*" >> "${UPM_MOCK_LOG:-/dev/null}"
+if [ "${1:-}" = "-u" ]; then
+  rc="${UPM_MOCK_ID_RC:-0}"
+  if [ "$rc" -ne 0 ]; then
+    exit "$rc"
+  fi
+  printf '%s\n' "${UPM_MOCK_UID:-1000}"
+  exit 0
+fi
+exec /usr/bin/id "$@"

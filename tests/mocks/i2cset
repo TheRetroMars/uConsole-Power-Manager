@@ -1,0 +1,5 @@
+#!/bin/bash
+set -euo pipefail
+
+printf 'i2cset %s\n' "$*" >> "${UPM_MOCK_LOG:-/dev/null}"
+exit "${UPM_MOCK_I2CSET_RC:-0}"

@@ -1,4 +1,5 @@
 #!/bin/bash
+set -euo pipefail
 
 # UPM Installer.
 
@@ -35,7 +36,9 @@ check_dependencies() {
   then
     echo "Missing dependencies: evtest, i2c-tools, inotify-tools,"
     echo "mako-notifier, and/or libnotify-bin."
-    read -r -p "Do you want to install them via apt-get now? [Y/n] " do_apt
+    local do_apt=""
+    read -r -p "Do you want to install them via apt-get now? [Y/n] " \
+      do_apt || true
     if [[ ! "$do_apt" =~ ^[Nn]$ ]]; then
       apt-get update
       apt-get install evtest i2c-tools inotify-tools mako-notifier libnotify-bin
@@ -90,7 +93,7 @@ check_device_locks() {
   fi
 
   local out
-  out=$(timeout 0.1 evtest --grab "$ev_dev" 2>&1)
+  out=$(timeout 0.1 evtest --grab "$ev_dev" 2>&1 || true)
 
   if [[ "$out" != *"grabbed by another process"* ]]; then
     return 0
@@ -108,8 +111,10 @@ check_device_locks() {
   echo \
     "[UPM] [WARNING] Input device is locked by upm_power_key_monitor.service."
 
+  local do_stop=""
   read -r -p \
-    "Do you want to stop the service to continue installation? [Y/n]" do_stop
+    "Do you want to stop the service to continue installation? [Y/n]" \
+    do_stop || true
 
   if [[ "$do_stop" =~ ^[Nn]$ ]]; then
     echo "Installation aborted."
@@ -119,7 +124,7 @@ check_device_locks() {
   echo "Stopping upm_power_key_monitor.service..."
   systemctl stop upm_power_key_monitor.service
 
-  out=$(timeout 0.1 evtest --grab "$ev_dev" 2>&1)
+  out=$(timeout 0.1 evtest --grab "$ev_dev" 2>&1 || true)
   if [[ "$out" == *"grabbed by another process"* ]]; then
     echo "ERROR: Input device is still locked. Installation aborted."
     exit 1
@@ -145,7 +150,7 @@ check_device_locks() {
 # ==============================================================================
 install_polkit_rules() {
   echo "Installing Polkit rules..."
-  if [ -n "$SUDO_USER" ]; then
+  if [ -n "${SUDO_USER:-}" ]; then
     cat > /etc/polkit-1/rules.d/99-upm-pishutdown.rules << EOF
 polkit.addRule(function(action, subject) {
     if (action.id.indexOf("org.freedesktop.login1.power-off") == 0 ||
@@ -181,8 +186,9 @@ install_files() {
         echo "Hook file differs: $(basename "$hook")"
         diff --color=auto "$dest" "$hook" 2>/dev/null \
           || true
+        local do_overwrite=""
         read -r -p "Overwrite with new version? [y/N] " \
-          do_overwrite
+          do_overwrite || true
         if [[ ! "$do_overwrite" =~ ^[Yy]$ ]]; then
           echo "Skipped: $(basename "$hook")"
           continue
@@ -196,7 +202,7 @@ install_files() {
   cp src/upm-cli.sh /usr/local/bin/upm
   chmod +x /usr/local/bin/upm
 
-  if [ -n "$SUDO_USER" ]; then
+  if [ -n "${SUDO_USER:-}" ]; then
     local user_home
     user_home=$(getent passwd "$SUDO_USER" | cut -d: -f6)
     mkdir -p "$user_home/.local/fakebin"
@@ -218,22 +224,27 @@ generate_uninstaller() {
   echo "Generating uninstaller..."
   cat > /usr/local/bin/upm-uninstall << 'EOF'
 #!/bin/bash
+set -euo pipefail
 if [ "$EUID" -ne 0 ]; then
   echo "Please run as root (sudo upm-uninstall)"
   exit 1
 fi
 echo "Stopping and disabling service..."
-/usr/local/bin/upm disable
+/usr/local/bin/upm disable || true
 rm -f /etc/systemd/system/upm_power_key_monitor.service
 rm -f /etc/systemd/system/upm_batt_monitor.service
-systemctl daemon-reload
+systemctl daemon-reload || true
 echo "Removing files..."
 rm -rf /etc/upm
 rm -rf /opt/upm
+rm -rf /var/lib/upm
+rm -rf /run/upm
+rm -f /var/log/upm.log
 rm -f /usr/local/bin/upm
-if [ -n "$SUDO_USER" ]; then
+if [ -n "${SUDO_USER:-}" ]; then
   USER_HOME=$(getent passwd "$SUDO_USER" | cut -d: -f6)
   rm -f "$USER_HOME/.local/fakebin/grep"
+  rmdir "$USER_HOME/.local/fakebin" 2>/dev/null || true
 fi
 rm -f /etc/polkit-1/rules.d/99-upm-pishutdown.rules
 rm -f /usr/local/bin/upm-uninstall
@@ -244,13 +255,15 @@ EOF
 
 install_usm() {
   echo "Installing USM helper..."
-  if [ -n "$SUDO_USER" ]; then
+  if [ -n "${SUDO_USER:-}" ]; then
     local target_uid
     target_uid=$(id -u "$SUDO_USER")
-    sudo -u "$SUDO_USER" \
+    if ! sudo -u "$SUDO_USER" \
       XDG_RUNTIME_DIR="/run/user/$target_uid" \
       DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$target_uid/bus" \
-      bash install_usm.sh
+      bash install_usm.sh; then
+      echo "WARN: Optional USM installation failed; continuing."
+    fi
   else
     echo "Skipping USM installation: Not running via sudo (no SUDO_USER found)."
   fi
@@ -260,7 +273,9 @@ prompt_start() {
   echo ""
   echo "Installation complete!"
   echo "The service is enabled to auto-start on boot."
-  read -r -p "Do you want to START the service right now? [y/N] " do_start
+  local do_start=""
+  read -r -p "Do you want to START the service right now? [y/N] " \
+    do_start || true
   if [[ "$do_start" =~ ^[Yy]$ ]]; then
     echo "Starting background service..."
     /usr/local/bin/upm start

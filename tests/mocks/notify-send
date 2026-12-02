@@ -1,0 +1,5 @@
+#!/bin/bash
+set -euo pipefail
+
+printf 'notify-send %s [DBUS=%s]\n' \
+  "$*" "${DBUS_SESSION_BUS_ADDRESS:-}" >> "${UPM_MOCK_LOG:-/dev/null}"

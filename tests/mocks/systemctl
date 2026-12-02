@@ -1,0 +1,8 @@
+#!/bin/bash
+set -euo pipefail
+
+printf 'systemctl %s\n' "$*" >> "${UPM_MOCK_LOG:-/dev/null}"
+if [ "${1:-}" = "is-active" ]; then
+  exit "${UPM_MOCK_SYSTEMCTL_ACTIVE_RC:-0}"
+fi
+exit "${UPM_MOCK_SYSTEMCTL_RC:-0}"

@@ -16,7 +16,7 @@
 
 <strict_stack_boundaries>
 ## 2. Technology Stack & Zero-Dependency Boundaries
-- **Runtime**: GNU Bash (`#!/bin/bash`; new scripts should enable `set -euo pipefail`) on Raspberry Pi OS (Debian/Ubuntu with `systemd` and Wayland desktop).
+- **Runtime**: GNU Bash (`#!/bin/bash` with mandatory `set -euo pipefail`, except the transparent `src/fakebin/grep` shim) on Raspberry Pi OS (Debian/Ubuntu with `systemd` and Wayland desktop).
 - **Allowed System Primitives**:
   - Hardware & Input: `evtest` (`--grab` / `EVIOCGRAB` on `axp221-pek`), `i2cget`/`i2cset` (bus 3, addr `0x34`, reg `0x36` on CM5 only), Linux sysfs (`/sys/devices/system/cpu/cpufreq/policy0`, `/sys/class/power_supply`, `/sys/class/backlight`, `/sys/class/graphics/fb0`, `/sys/class/drm/card*-HDMI-*/status`).
   - Events & Services: `udevadm monitor`, `inotifywait`, `stdbuf`, `systemctl`, `journalctl`, Polkit (`/etc/polkit-1/rules.d/`), `shutdown`.
@@ -27,7 +27,7 @@
   - FORBIDDEN: `package.json`, `requirements.txt`, `node_modules`, or external third-party daemon frameworks.
   - FORBIDDEN: Background `sleep` polling loops for power key, battery, charger, or backlight monitoring.
   - FORBIDDEN: Writing to AXP228 I2C register `0x36` on non-CM5 hardware, or exiting `upm_monitor_power_key` without restoring `ORIG_I2C_VAL` in the `EXIT` trap.
-  - FORBIDDEN: Setting executable (`+x`) permissions on files inside `src/` in the repository; `install.sh` is the single source of truth for deployment permissions.
+  - FORBIDDEN: Setting executable (`+x`) permissions on files inside `src/` or `tests/` in the repository; `install.sh` is the single source of truth for deployment permissions.
 </strict_stack_boundaries>
 
 <developer_ux_and_naming_rules>
@@ -46,6 +46,7 @@ Every AI Agent contributing to this repository MUST uphold these naming discipli
    - `src/hooks/upm_hook_*.sh`: Lifecycle hook templates (`short_press`, `hold_2s`, `hold_5s`, `hold_10s`, `freq_powersave`, `freq_restore`, `batt_{above,below}_{50,20,10,5}`) installed to `/opt/upm/hooks/`.
    - `src/fakebin/grep`: `pishutdown` HID keyboard detection workaround installed to `~/.local/fakebin/grep`.
    - `systemd/upm_power_key_monitor.service` & `systemd/upm_batt_monitor.service`: System-level systemd units installed to `/etc/systemd/system/`.
+   - `tests/`: Pure Bash offline mock test suite (`tests/run_tests.sh`, `tests/lib/test_helper.sh`, `tests/mocks/*`, `tests/cases/test_*.sh`), all stored as `0644`.
 2. **Function Naming**:
    - `upm_cmd_*`: Runtime user/auto control commands (`upm_cmd_power`, `upm_cmd_bright`).
    - `upm_*`: Core CLI commands, monitors, pure decision logic, and cleanup handlers (e.g., `upm_monitor_power_key`, `upm_monitor_battery`, `upm_decide_target_state`, `upm_read_hardware_sensors`, `upm_evaluate_system_state`, `upm_apply_system_state`, `upm_check_and_fire_battery_hooks`, `upm_backlight_flash`, `upm_device_sleep_or_resume`, `upm_notify_user`, `upm_kill_timer_safely`, `upm_power_key_cleanup`, `upm_batt_cleanup`).
@@ -57,7 +58,7 @@ Every AI Agent contributing to this repository MUST uphold these naming discipli
    - Function-scoped variables MUST be declared with `local`.
 4. **Line Wrapping & Character Limit Standards**:
    - **`AGENTS.md` Natural Language Wrapping Exception**: `AGENTS.md` adopts natural language wrapping (semantic line breaks per sentence or clause) for fluid reading and contextual coherence.
-   - **Strict 80-Character Limit Everywhere Else**: All other files across the repository (including `src/upm-cli.sh`, `install.sh`, `conf/upm.conf`, `DESIGN.md`, `README.md`, and comments) MUST strictly adhere to a maximum of 80 characters per line.
+   - **Strict 80-Character Limit Everywhere Else**: All other files across the repository (including `src/`, `tests/`, `install*.sh`, `conf/upm.conf`, `DESIGN.md`, `README.md`, and comments) MUST strictly adhere to a maximum of 80 characters per line.
    - **Allowed Exceptions**: Unbreakable URLs and continuous literal strings that cannot be split safely.
 5. **English-Only Invariant for `AGENTS.md`**:
    - `AGENTS.md` MUST strictly and exclusively be authored in English to maintain cross-agent comprehension and global developer consistency.
@@ -69,7 +70,7 @@ Every AI agent writing or refactoring code for this project MUST strictly uphold
 
 1. **FHS Compliance & Complete Uninstallation**:
    - Core executables and hooks MUST reside in `/opt/upm/`, configuration in `/etc/upm/`, CLI entrypoint in `/usr/local/bin/upm`, runtime locks/FIFOs in `/run/upm/`, persistent state flags in `/var/lib/upm/`, systemd units in `/etc/systemd/system/`, and Polkit rules in `/etc/polkit-1/rules.d/`.
-   - Every file or directory created or copied by `install.sh` MUST have a corresponding removal command in `generate_uninstaller()` within `install.sh`.
+   - Every file or directory created or copied by `install.sh` or UPM runtime MUST have a corresponding removal command in `generate_uninstaller()` within `install.sh`.
 2. **Dual-Service Event-Driven Zero-Polling Architecture**:
    - `upm_power_key_monitor.service` MUST listen via `evtest --grab` on `axp221-pek` piped through `$POWER_KEY_FIFO_PATH`.
    - `upm_batt_monitor.service` MUST listen concurrently via `stdbuf -oL udevadm monitor --subsystem-match=power_supply --subsystem-match=drm` and `inotifywait -m -e modify "$bl_path/bl_power"` piped through `$BATT_FIFO_PATH`.
@@ -80,7 +81,7 @@ Every AI agent writing or refactoring code for this project MUST strictly uphold
    - `upm_power_key_monitor.service` holds an exclusive `EVIOCGRAB` lock on `axp221-pek`; installers and interactive tests MUST check for locks and stop the service before grabbing the device.
 4. **Safe Timer, Debounce & Backlight Restoration Traps**:
    - `upm_kill_timer_safely()` MUST verify `ppid == $$` before `kill` and `wait` on `$TIMER_PID` to prevent killing reused PIDs (CWE-829) and leaving zombie processes.
-   - Debounce subshells in `upm_apply_system_state()` MUST trap `SIGTERM SIGINT` and verify parent liveness (`kill -0 "$PPID"`) before applying CPU state.
+   - Debounce subshells in `upm_apply_system_state()` MUST trap `SIGTERM SIGINT` and verify monitor liveness (`kill -0 "$monitor_pid"`) before applying CPU state.
    - `upm_backlight_flash()` MUST trap `SIGTERM SIGINT` and restore original `fb0/blank` and `bl_power` values so interrupting the 5-second warning never leaves a black screen.
 5. **Decoupled Decision Logic, Atomic State & Low-Battery Breakthrough**:
    - `upm_decide_target_state()` MUST remain a side-effect-free (read-only) decision function (reading only `$FILE_PATH_LOW_BATT_BREAKTHROUGH`), testable via `upm test_logic <bl_power> <has_ext> <batt_cap> <is_charging>`.
@@ -93,8 +94,8 @@ Every AI agent writing or refactoring code for this project MUST strictly uphold
    - `install.sh` MUST preserve existing `/etc/upm/upm.conf` (saving new defaults to `/etc/upm/upm.conf.new`) and prompt with a diff before overwriting user-modified hooks.
 7. **Systemd Crash-Loop Protection & Bash Static Hygiene**:
    - Both systemd units MUST define `StartLimitIntervalSec=300` and `StartLimitBurst=5` alongside `Restart=always` and `RestartSec=5`.
-   - All scripts MUST pass `bash -n` and `shellcheck` with zero errors and zero warnings; new scripts should enable `set -euo pipefail`.
-   - When editing exit traps (`upm_power_key_cleanup`, `upm_batt_cleanup`), guard potentially unset variables with `${VAR:-}` and expected non-zero commands with `|| true`.
+   - All scripts MUST enable `set -euo pipefail` (except the transparent `src/fakebin/grep` shim) and pass `bash -n`, `shellcheck`, and `bash tests/run_tests.sh` with zero errors and zero warnings.
+   - When editing exit traps (`upm_power_key_cleanup`, `upm_batt_cleanup`), disable abort-on-error (`set +e`), guard potentially unset variables with `${VAR:-}`, and guard expected non-zero commands with `|| true`.
 </architectural_invariants>
 
 <agent_execution_discipline>
@@ -120,18 +121,18 @@ Every AI agent writing or refactoring code for this project MUST strictly uphold
    - The main agent AND every invoked subagent MUST strictly prioritize platform built-in tools (`read_file`, `edit_file`, `write_file`, etc.) for all file inspections, readings, creations, and edits.
    - Running shell/bash commands (`cat`, `grep`, `sed`, `awk`, `find`, `wc`) for basic file reading or content manipulation is STRICTLY FORBIDDEN whenever built-in tools can perform the task.
    - Whenever invoking a subagent, the parent prompt MUST explicitly instruct the subagent to use built-in tools only for file reads/edits.
-   - `run_command` is reserved strictly for running syntax/lint checks (`bash -n`, `shellcheck`), installer/service commands (`sudo bash install.sh`, `systemctl`), logic tests (`upm test_logic`), or system diagnostics that built-in tools cannot perform.
+   - `run_command` is reserved strictly for running syntax/lint checks (`bash -n`, `shellcheck`), the mock test suite (`bash tests/run_tests.sh`), installer/service commands (`sudo bash install.sh`, `systemctl`), logic tests (`upm test_logic`), or system diagnostics that built-in tools cannot perform.
 
 ### 5.2 Verification & Execution Security Invariants
 1. **Mandatory Verification on Every Change**:
-   - Every script change MUST pass `bash -n` and `shellcheck` on modified files, plus `upm test_logic` matrix verification for state-decision changes.
+   - Every script change MUST pass `bash tests/run_tests.sh` (which enforces `bash -n`, `shellcheck`, 80-character line checks on scripts/configs, and all mock/edge-case tests), plus `upm test_logic` matrix verification for state-decision changes.
    - Hardware, I2C, `evtest`, hook, or installer changes also require an on-device verification checklist (including `upm dry_run_monitor_power_key` and `upm dry_run_monitor_battery` after stopping active services).
 2. **Test Integrity (Foundation Invariant)**:
    - Never weaken, skip, or bypass verification checks to make code appear green. Report any hardware-only checks that could not be executed in the current environment explicitly.
 3. **No Inline Script Injection**:
    - Avoid opaque inline eval/script injection commands; keep verification transparent and reproducible.
 4. **Repository Permission Invariants**:
-   - Do NOT commit `+x` permissions on files under `src/`; `install.sh` applies `chmod +x` on deployed targets (`/usr/local/bin/upm`, `/usr/local/bin/upm-uninstall`, `/opt/upm/hooks/*.sh`, `~/.local/fakebin/grep`).
+   - Do NOT commit `+x` permissions on files under `src/` or `tests/`; `install.sh` applies `chmod +x` on deployed targets (`/usr/local/bin/upm`, `/usr/local/bin/upm-uninstall`, `/opt/upm/hooks/*.sh`, `~/.local/fakebin/grep`).
 
 ### 5.3 Release Discipline & Documentation Sync
 1. **Root-Cause Fixes Only (Zero Bug Masking)**:

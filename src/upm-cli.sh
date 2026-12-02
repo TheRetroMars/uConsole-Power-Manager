@@ -1,17 +1,25 @@
 #!/bin/bash
 # CLI tool and core logic for UPM features.
+set -euo pipefail
 
 # --- 1. Configuration and Paths ---
-readonly FILE_PATH_CONF="/etc/upm/upm.conf"
-readonly FILE_PATH_VERSION="/opt/upm/upm.version"
+readonly FILE_PATH_CONF="${UPM_CONF_FILE:-/etc/upm/upm.conf}"
+readonly FILE_PATH_VERSION="${UPM_VERSION_FILE:-/opt/upm/upm.version}"
 readonly SERVICE_POWER="upm_power_key_monitor.service"
 readonly SERVICE_BATT="upm_batt_monitor.service"
-readonly FILE_PATH_POWER_KEY_LOCK="/run/upm/upm_power_key.lock"
-readonly FILE_PATH_BATTERY_LOCK="/run/upm/upm_battery.lock"
-readonly DIR_PATH_CPU_POLICY="/sys/devices/system/cpu/cpufreq/policy0"
+readonly DIR_PATH_RUN="${UPM_RUN_DIR:-/run/upm}"
+readonly FILE_PATH_POWER_KEY_LOCK="${DIR_PATH_RUN}/upm_power_key.lock"
+readonly FILE_PATH_BATTERY_LOCK="${DIR_PATH_RUN}/upm_battery.lock"
+readonly DIR_PATH_SYS="${UPM_SYS_DIR:-/sys}"
+readonly DIR_PATH_CPU_POLICY=\
+"${DIR_PATH_SYS}/devices/system/cpu/cpufreq/policy0"
+readonly DIR_PATH_RUN_USER="${UPM_RUN_USER_DIR:-/run/user}"
+readonly FILE_PATH_DEVICE_MODEL=\
+"${UPM_DEVICE_MODEL_FILE:-/proc/device-tree/model}"
+readonly DIR_PATH_INPUT_BY_PATH="${UPM_INPUT_DIR:-/dev/input/by-path}"
 
 # --- 2. Hook Paths ---
-readonly DIR_PATH_HOOKS="/opt/upm/hooks"
+readonly DIR_PATH_HOOKS="${UPM_HOOKS_DIR:-/opt/upm/hooks}"
 readonly HOOK_SHORT_PRESS="${DIR_PATH_HOOKS}/upm_hook_short_press.sh"
 readonly HOOK_HOLD_2S="${DIR_PATH_HOOKS}/upm_hook_hold_2s.sh"
 readonly HOOK_HOLD_5S="${DIR_PATH_HOOKS}/upm_hook_hold_5s.sh"
@@ -22,12 +30,16 @@ readonly HOOK_FREQ_RESTORE="${DIR_PATH_HOOKS}/upm_hook_freq_restore.sh"
 # --- 3. Timing & Modes ---
 
 # Interval for the 5-second power key warning backlight flash
-readonly BACKLIGHT_FLASH_INTERVAL_SEC="0.5"
+readonly BACKLIGHT_FLASH_INTERVAL_SEC=\
+"${UPM_BACKLIGHT_FLASH_INTERVAL_SEC:-0.5}"
+readonly UPM_HOLD_2S_SEC="${UPM_HOLD_2S_SEC:-2}"
+readonly UPM_HOLD_5S_DELTA_SEC="${UPM_HOLD_5S_DELTA_SEC:-3}"
+readonly UPM_HOLD_10S_DELTA_SEC="${UPM_HOLD_10S_DELTA_SEC:-}"
 
 readonly BATT_FREQ_MODE_NORMAL="normal"
 readonly BATT_FREQ_MODE_POWER_SAVE="powersave"
 
-readonly DIR_PATH_UPM_STATE="/var/lib/upm"
+readonly DIR_PATH_UPM_STATE="${UPM_STATE_DIR:-/var/lib/upm}"
 readonly FILE_PATH_POWER_MANUAL_OVERRIDE=\
 "${DIR_PATH_UPM_STATE}/power_manual_override"
 readonly FILE_PATH_BRIGHT_MANUAL_OVERRIDE=\
@@ -71,6 +83,16 @@ SYS_PATH_BACKLIGHT=""
 SYS_PATH_FB0=""
 SYS_PATH_BATT=""
 
+UPM_ENABLE_DEBUG="${UPM_ENABLE_DEBUG:-false}"
+UPM_LONG_PRESS_SEC="${UPM_LONG_PRESS_SEC:-10}"
+UPM_BATT_STATE_DEBOUNCE_SEC="${UPM_BATT_STATE_DEBOUNCE_SEC:-5}"
+LAST_BATT_LEVEL=""
+LAST_IS_CHARGING=""
+HW_BL_POWER="0"
+HW_HAS_EXT="false"
+HW_BATT_CAP="100"
+HW_IS_CHARGING="false"
+
 
 ################################################################################
 # 1. Basic Utilities
@@ -101,8 +123,13 @@ upm_decide_target_state() {
   local batt_cap="$3"
   local is_charging="$4"
 
+  if [[ ! "$batt_cap" =~ ^[0-9]+$ ]]; then
+    batt_cap="$UPM_BATT_CAP_FULL"
+  fi
   local is_break="false"
-  [[ -f "$FILE_PATH_LOW_BATT_BREAKTHROUGH" ]] && is_break="true"
+  if [[ -f "$FILE_PATH_LOW_BATT_BREAKTHROUGH" ]]; then
+    is_break="true"
+  fi
 
   local cond_powersave="false"
   if [[ "$is_charging" == "false" ]]; then
@@ -194,14 +221,14 @@ check_root() {
 #   0 on success.
 # ==============================================================================
 upm_kill_timer_safely() {
-  if [ -n "$TIMER_PID" ]; then
+  if [ -n "${TIMER_PID:-}" ]; then
     # Verify PID is our direct child to prevent reused PID kills (CWE-829)
     local ppid
-    ppid=$(ps -o ppid= -p "$TIMER_PID" 2>/dev/null | tr -d ' ')
+    ppid=$(ps -o ppid= -p "$TIMER_PID" 2>/dev/null | tr -d ' ' || true)
     if [ "$ppid" = "$$" ]; then
       log_msg "DEBUG" "Killing active timer subshell (PID: $TIMER_PID)"
-      kill "$TIMER_PID" 2>/dev/null
-      wait "$TIMER_PID" 2>/dev/null
+      kill "$TIMER_PID" 2>/dev/null || true
+      wait "$TIMER_PID" 2>/dev/null || true
     fi
     TIMER_PID=""
   fi
@@ -224,8 +251,8 @@ upm_kill_timer_safely() {
 # ==============================================================================
 _get_backlight_path() {
   if [ -z "$SYS_PATH_BACKLIGHT" ] || [ ! -d "$SYS_PATH_BACKLIGHT" ]; then
-    SYS_PATH_BACKLIGHT=$(find /sys/class/backlight -maxdepth 1 -mindepth 1 \
-      2>/dev/null | head -n 1)
+    SYS_PATH_BACKLIGHT=$(find "${DIR_PATH_SYS}/class/backlight" -maxdepth 1 \
+      -mindepth 1 2>/dev/null | head -n 1 || true)
   fi
 }
 
@@ -246,7 +273,8 @@ _get_backlight_path() {
 # ==============================================================================
 _get_fb_path() {
   if [ -z "$SYS_PATH_FB0" ] || [ ! -d "$SYS_PATH_FB0" ]; then
-    SYS_PATH_FB0=$(find /sys/class/graphics -name "fb0" 2>/dev/null | head -n 1)
+    SYS_PATH_FB0=$(find "${DIR_PATH_SYS}/class/graphics" -name "fb0" \
+      2>/dev/null | head -n 1 || true)
   fi
 }
 
@@ -267,10 +295,10 @@ _get_fb_path() {
 # ==============================================================================
 _get_batt_path() {
   if [ -z "$SYS_PATH_BATT" ] || [ ! -d "$SYS_PATH_BATT" ]; then
-    SYS_PATH_BATT="/sys/class/power_supply/axp20x-battery"
+    SYS_PATH_BATT="${DIR_PATH_SYS}/class/power_supply/axp20x-battery"
     if [ ! -d "$SYS_PATH_BATT" ]; then
-      SYS_PATH_BATT=$(find /sys/class/power_supply -name "BAT*" \
-        2>/dev/null | head -n 1)
+      SYS_PATH_BATT=$(find "${DIR_PATH_SYS}/class/power_supply" -name "BAT*" \
+        2>/dev/null | head -n 1 || true)
     fi
   fi
 }
@@ -292,14 +320,14 @@ _get_batt_path() {
 upm_notify_user() {
   local msg="$1"
   local user
-  user=$(who | awk '{print $1}' | head -n 1)
-  [ -z "$user" ] && return
+  user=$(who | awk 'NR==1 {print $1}' || true)
+  [ -z "$user" ] && return 0
   local uid
-  uid=$(id -u "$user" 2>/dev/null)
-  [ -z "$uid" ] && return
+  uid=$(id -u "$user" 2>/dev/null || true)
+  [ -z "$uid" ] && return 0
 
-  local dbus_addr="unix:path=/run/user/$uid/bus"
-  if [ -S "/run/user/$uid/bus" ]; then
+  local dbus_addr="unix:path=${DIR_PATH_RUN_USER}/$uid/bus"
+  if [ -S "${DIR_PATH_RUN_USER}/$uid/bus" ]; then
     sudo -u "$user" DBUS_SESSION_BUS_ADDRESS="$dbus_addr" \
       notify-send -a "uConsole" "System Performance" "$msg" 2>/dev/null &
   fi
@@ -348,8 +376,9 @@ upm_enable() {
 #   0 on success.
 # ==============================================================================
 upm_disable() {
-  sudo systemctl stop "$SERVICE_POWER" "$SERVICE_BATT" >/dev/null 2>&1
-  sudo systemctl disable "$SERVICE_POWER" "$SERVICE_BATT" >/dev/null 2>&1
+  sudo systemctl stop "$SERVICE_POWER" "$SERVICE_BATT" >/dev/null 2>&1 || true
+  sudo systemctl disable "$SERVICE_POWER" "$SERVICE_BATT" \
+    >/dev/null 2>&1 || true
   log_msg "INFO" "Services disabled and stopped."
 }
 
@@ -520,7 +549,7 @@ upm_status() {
   while read -r line; do log_msg "INFO" "  $line"; done < "$FILE_PATH_CONF"
   echo ""
   log_msg "INFO" "Systemd Service Status:"
-  sudo systemctl status "$SERVICE_POWER" "$SERVICE_BATT" --no-pager
+  sudo systemctl status "$SERVICE_POWER" "$SERVICE_BATT" --no-pager || true
 }
 
 # ==============================================================================
@@ -577,14 +606,14 @@ upm_device_sleep_or_resume() {
 
   if [ -n "$BL_PATH" ] && [ -n "$FB_PATH" ]; then
     local STATE
-    STATE=$(cat "$BL_PATH/bl_power" 2>/dev/null)
+    STATE=$(cat "$BL_PATH/bl_power" 2>/dev/null || true)
     if [ "$STATE" = "4" ]; then
-      echo "0" > "$FB_PATH/blank" 2>/dev/null
-      echo "0" > "$BL_PATH/bl_power" 2>/dev/null
+      echo "0" > "$FB_PATH/blank" 2>/dev/null || true
+      echo "0" > "$BL_PATH/bl_power" 2>/dev/null || true
       log_msg "INFO" "Screen turned on."
     else
-      echo "1" > "$FB_PATH/blank" 2>/dev/null
-      echo "4" > "$BL_PATH/bl_power" 2>/dev/null
+      echo "1" > "$FB_PATH/blank" 2>/dev/null || true
+      echo "4" > "$BL_PATH/bl_power" 2>/dev/null || true
       log_msg "INFO" "Screen turned off."
     fi
   else
@@ -621,33 +650,36 @@ upm_backlight_flash() {
 
   local orig_bl
   local orig_fb
-  orig_bl=$(cat "$BL_PATH/bl_power" 2>/dev/null || echo "0")
-  orig_fb=$(cat "$FB_PATH/blank" 2>/dev/null || echo "0")
+  orig_bl=$(cat "$BL_PATH/bl_power" 2>/dev/null || true)
+  [ -n "$orig_bl" ] || orig_bl="0"
+  orig_fb=$(cat "$FB_PATH/blank" 2>/dev/null || true)
+  [ -n "$orig_fb" ] || orig_fb="0"
   log_msg "DEBUG" "Read original state: fb0=$orig_fb, bl_power=$orig_bl"
 
   trap '
+    set +e
     log_msg "DEBUG" "Trap triggered, restoring: fb0=$orig_fb, bl_power=$orig_bl"
-    echo "$orig_fb" > "$FB_PATH/blank" 2>/dev/null
-    echo "$orig_bl" > "$BL_PATH/bl_power" 2>/dev/null
+    echo "$orig_fb" > "$FB_PATH/blank" 2>/dev/null || true
+    echo "$orig_bl" > "$BL_PATH/bl_power" 2>/dev/null || true
     exit 0
   ' SIGTERM SIGINT
 
   log_msg "INFO" "Flashing backlight via blank & bl_power..."
   for _ in {1..3}; do
     log_msg "DEBUG" "Writing 1 to blank, 4 to bl_power"
-    echo 1 > "$FB_PATH/blank" 2>/dev/null
-    echo 4 > "$BL_PATH/bl_power" 2>/dev/null
+    echo 1 > "$FB_PATH/blank" 2>/dev/null || true
+    echo 4 > "$BL_PATH/bl_power" 2>/dev/null || true
     sleep "$BACKLIGHT_FLASH_INTERVAL_SEC"
 
     log_msg "DEBUG" "Writing 0 to blank, 0 to bl_power"
-    echo 0 > "$FB_PATH/blank" 2>/dev/null
-    echo 0 > "$BL_PATH/bl_power" 2>/dev/null
+    echo 0 > "$FB_PATH/blank" 2>/dev/null || true
+    echo 0 > "$BL_PATH/bl_power" 2>/dev/null || true
     sleep "$BACKLIGHT_FLASH_INTERVAL_SEC"
   done
 
   log_msg "DEBUG" "Restoring: fb0=$orig_fb, bl_power=$orig_bl"
-  echo "$orig_fb" > "$FB_PATH/blank" 2>/dev/null
-  echo "$orig_bl" > "$BL_PATH/bl_power" 2>/dev/null
+  echo "$orig_fb" > "$FB_PATH/blank" 2>/dev/null || true
+  echo "$orig_bl" > "$BL_PATH/bl_power" 2>/dev/null || true
 }
 
 
@@ -676,18 +708,21 @@ upm_backlight_flash() {
 #   0 on success.
 # ==============================================================================
 upm_power_key_cleanup() {
+  set +e
   log_msg "INFO" "Caught exit signal, running power key monitor cleanup..."
   upm_kill_timer_safely
-  if [ -n "$POWER_KEY_EVTEST_PID" ]; then
+  if [ -n "${POWER_KEY_EVTEST_PID:-}" ]; then
     log_msg "DEBUG" "Killing evtest (PID: $POWER_KEY_EVTEST_PID)"
-    kill "$POWER_KEY_EVTEST_PID" 2>/dev/null
+    kill "$POWER_KEY_EVTEST_PID" 2>/dev/null || true
   fi
-  if [ "$IS_CM5" = true ] && [ -n "$ORIG_I2C_VAL" ]; then
+  if [ "${IS_CM5:-false}" = true ] && [ -n "${ORIG_I2C_VAL:-}" ]; then
     log_msg "INFO" "Restoring AXP228 register 0x36 to: $ORIG_I2C_VAL"
-    i2cset -f -y 3 0x34 0x36 "$ORIG_I2C_VAL"
+    i2cset -f -y 3 0x34 0x36 "$ORIG_I2C_VAL" || true
   fi
-  rm -f "$FILE_PATH_POWER_KEY_LOCK"
-  [ -n "$POWER_KEY_FIFO_PATH" ] && rm -f "$POWER_KEY_FIFO_PATH"
+  rm -f "$FILE_PATH_POWER_KEY_LOCK" || true
+  if [ -n "${POWER_KEY_FIFO_PATH:-}" ]; then
+    rm -f "$POWER_KEY_FIFO_PATH" || true
+  fi
   log_msg "INFO" "Power key monitor cleanup complete."
 }
 
@@ -710,16 +745,19 @@ upm_power_key_cleanup() {
 #   0 on success.
 # ==============================================================================
 upm_batt_cleanup() {
+  set +e
   log_msg "INFO" "Caught exit signal, running battery monitor cleanup..."
   upm_kill_timer_safely
-  if [ -n "$BATT_UDEV_PID" ]; then
-    kill "$BATT_UDEV_PID" 2>/dev/null
+  if [ -n "${BATT_UDEV_PID:-}" ]; then
+    kill "$BATT_UDEV_PID" 2>/dev/null || true
   fi
-  if [ -n "$BATT_INOTIFY_PID" ]; then
-    kill "$BATT_INOTIFY_PID" 2>/dev/null
+  if [ -n "${BATT_INOTIFY_PID:-}" ]; then
+    kill "$BATT_INOTIFY_PID" 2>/dev/null || true
   fi
-  rm -f "$FILE_PATH_BATTERY_LOCK"
-  [ -n "$BATT_FIFO_PATH" ] && rm -f "$BATT_FIFO_PATH"
+  rm -f "$FILE_PATH_BATTERY_LOCK" || true
+  if [ -n "${BATT_FIFO_PATH:-}" ]; then
+    rm -f "$BATT_FIFO_PATH" || true
+  fi
   log_msg "INFO" "Battery monitor cleanup complete."
 }
 
@@ -751,13 +789,13 @@ upm_batt_cleanup() {
 upm_monitor_power_key() {
   local is_dry_run="${1:-false}"
 
-  mkdir -p /run/upm
-  chmod 755 /run/upm 2>/dev/null
+  mkdir -p "$DIR_PATH_RUN" 2>/dev/null || true
+  chmod 755 "$DIR_PATH_RUN" 2>/dev/null || true
 
   if [ -f "$FILE_PATH_POWER_KEY_LOCK" ]; then
     local lock_pid
-    lock_pid=$(cat "$FILE_PATH_POWER_KEY_LOCK")
-    if kill -0 "$lock_pid" 2>/dev/null; then
+    lock_pid=$(cat "$FILE_PATH_POWER_KEY_LOCK" 2>/dev/null || true)
+    if [ -n "$lock_pid" ] && kill -0 "$lock_pid" 2>/dev/null; then
       log_msg "ERROR" "Monitor is already running (PID: $lock_pid)."
       log_msg "ERROR" "Please stop the background service first (upm stop)."
       exit 1
@@ -776,7 +814,7 @@ upm_monitor_power_key() {
   trap 'upm_power_key_cleanup' EXIT
   trap 'exit 0' SIGINT SIGTERM
 
-  local model_path="/proc/device-tree/model"
+  local model_path="$FILE_PATH_DEVICE_MODEL"
   if [ -f "$model_path" ]; then
     local model_name
     model_name=$(tr -d '\0' < "$model_path")
@@ -797,7 +835,7 @@ upm_monitor_power_key() {
   fi
 
   local ev_dev=""
-  for dev in /dev/input/by-path/*; do
+  for dev in "${DIR_PATH_INPUT_BY_PATH}"/*; do
     if [[ "$dev" == *"axp221-pek"* ]]; then
       ev_dev="$dev"
       break
@@ -809,7 +847,8 @@ upm_monitor_power_key() {
     exit 1
   fi
 
-  out=$(timeout 0.1 evtest --grab "$ev_dev" 2>&1)
+  local out
+  out=$(timeout 0.1 evtest --grab "$ev_dev" 2>&1 || true)
   if [[ "$out" == *"grabbed by another process"* ]]; then
     log_msg "ERROR" "Input device is locked by another program (EVIOCGRAB)."
     exit 1
@@ -820,8 +859,8 @@ upm_monitor_power_key() {
   local last_down=0
   local last_short_press=0
 
-  POWER_KEY_FIFO_PATH="/run/upm/power_events_$$.fifo"
-  rm -f "$POWER_KEY_FIFO_PATH" 2>/dev/null
+  POWER_KEY_FIFO_PATH="${DIR_PATH_RUN}/power_events_$$.fifo"
+  rm -f "$POWER_KEY_FIFO_PATH" 2>/dev/null || true
   if ! mkfifo "$POWER_KEY_FIFO_PATH"; then
     log_msg "ERROR" "Failed to create FIFO at $POWER_KEY_FIFO_PATH"
     exit 1
@@ -833,11 +872,12 @@ upm_monitor_power_key() {
   while read -r line; do
     if [[ "$line" == *"type 1 (EV_KEY), code 116 (KEY_POWER), value 1"* ]]; then
       log_msg "DEBUG" "Power key DOWN detected."
+      upm_kill_timer_safely
       last_down=$(date +%s.%N)
 
       (
         log_msg "DEBUG" "[Timer] Waiting 2s for HOOK_HOLD_2S..."
-        sleep 2
+        sleep "$UPM_HOLD_2S_SEC"
         log_msg "DEBUG" "[Timer] 2s reached! Executing 2s hook."
         if [ "$is_dry_run" = true ]; then
           log_msg "WARN" "(DRY RUN) 2s hold hook triggered."
@@ -846,7 +886,7 @@ upm_monitor_power_key() {
         fi
 
         log_msg "DEBUG" "[Timer] Waiting 3s for HOOK_HOLD_5S..."
-        sleep 3
+        sleep "$UPM_HOLD_5S_DELTA_SEC"
         log_msg "DEBUG" "[Timer] 5s reached! Executing 5s hook."
         if [ "$is_dry_run" = true ]; then
           log_msg "WARN" "(DRY RUN) 5s hold hook triggered."
@@ -855,8 +895,11 @@ upm_monitor_power_key() {
         fi
 
         local remaining=$((UPM_LONG_PRESS_SEC - 5))
+        if [ -n "$UPM_HOLD_10S_DELTA_SEC" ]; then
+          remaining="$UPM_HOLD_10S_DELTA_SEC"
+        fi
         log_msg "INFO" "[Timer] Waiting remaining $remaining seconds..."
-        sleep $remaining
+        sleep "$remaining"
 
         log_msg "DEBUG" "[Timer] ${UPM_LONG_PRESS_SEC}s reached!"
         if [ "$is_dry_run" = true ]; then
@@ -876,8 +919,14 @@ upm_monitor_power_key() {
       log_msg "DEBUG" "Power key UP detected."
       upm_kill_timer_safely
 
+      if [ "$last_down" = "0" ]; then
+        log_msg "DEBUG" "Stray power key UP ignored."
+        continue
+      fi
+
       local duration
       duration=$(awk "BEGIN {print $now - $last_down}")
+      last_down=0
 
       if ( awk "BEGIN {exit !($duration > 0.05 && $duration < 0.7)}" ); then
         local cd_time
@@ -926,11 +975,12 @@ upm_read_hardware_sensors() {
   _get_backlight_path
   bl_path="$SYS_PATH_BACKLIGHT"
   if [ -n "$bl_path" ] && [ -f "$bl_path/bl_power" ]; then
-    HW_BL_POWER=$(cat "$bl_path/bl_power" 2>/dev/null || echo "0")
+    HW_BL_POWER=$(cat "$bl_path/bl_power" 2>/dev/null || true)
+    [ -n "$HW_BL_POWER" ] || HW_BL_POWER="0"
   fi
 
   HW_HAS_EXT="false"
-  for drm_status in /sys/class/drm/card*-HDMI-*/status; do
+  for drm_status in "${DIR_PATH_SYS}"/class/drm/card*-HDMI-*/status; do
     if [ -f "$drm_status" ]; then
       if grep -q "^connected$" "$drm_status" 2>/dev/null; then
         HW_HAS_EXT="true"
@@ -945,8 +995,10 @@ upm_read_hardware_sensors() {
   _get_batt_path
   batt_path="$SYS_PATH_BATT"
   if [ -n "$batt_path" ] && [ -f "$batt_path/capacity" ]; then
-    HW_BATT_CAP=$(cat "$batt_path/capacity" 2>/dev/null || echo "100")
-    batt_status=$(cat "$batt_path/status" 2>/dev/null || echo "Discharging")
+    HW_BATT_CAP=$(cat "$batt_path/capacity" 2>/dev/null || true)
+    [[ "$HW_BATT_CAP" =~ ^[0-9]+$ ]] || HW_BATT_CAP="100"
+    batt_status=$(cat "$batt_path/status" 2>/dev/null || true)
+    [ -n "$batt_status" ] || batt_status="Discharging"
   fi
 
   HW_IS_CHARGING="false"
@@ -975,10 +1027,16 @@ upm_read_hardware_sensors() {
 #   0 on success.
 # ==============================================================================
 _get_current_brightness() {
-  if [[ -n "$SYS_PATH_BACKLIGHT" && -f "$SYS_PATH_BACKLIGHT/brightness" ]]; then
-    cat "$SYS_PATH_BACKLIGHT/brightness" 2>/dev/null && return 0
+  local val=""
+  if [[ -n "$SYS_PATH_BACKLIGHT" \
+     && -f "$SYS_PATH_BACKLIGHT/brightness" ]]; then
+    val=$(cat "$SYS_PATH_BACKLIGHT/brightness" 2>/dev/null || true)
   fi
-  printf '%s\n' "$UPM_BRIGHTNESS_DEFAULT"
+  if [[ -n "$val" ]]; then
+    printf '%s\n' "$val"
+  else
+    printf '%s\n' "$UPM_BRIGHTNESS_DEFAULT"
+  fi
 }
 
 # ==============================================================================
@@ -1002,21 +1060,32 @@ _get_current_brightness() {
 #   0 on success.
 # ==============================================================================
 upm_check_and_fire_battery_hooks() {
+  local is_dry_run="${1:-false}"
   local cur_b hook_script
+
+  if [[ "$HW_IS_CHARGING" == "true" \
+     && -f "$FILE_PATH_LOW_BATT_BREAKTHROUGH" ]]; then
+    if [[ "$is_dry_run" == true ]]; then
+      log_msg "WARN" "(DRY RUN) Would remove low_battery_breakthrough flag."
+    elif ! rm -f "$FILE_PATH_LOW_BATT_BREAKTHROUGH" 2>/dev/null; then
+      log_msg "ERROR" "Failed to remove low_battery_breakthrough flag"
+    fi
+  fi
 
   if [[ -n "$LAST_IS_CHARGING" \
      && "$HW_IS_CHARGING" != "$LAST_IS_CHARGING" ]]; then
     log_msg "DEBUG" \
       "[Eval] Charging changed: $LAST_IS_CHARGING -> $HW_IS_CHARGING"
     if [[ "$HW_IS_CHARGING" == "true" ]]; then
-      if ! rm -f "$FILE_PATH_LOW_BATT_BREAKTHROUGH" 2>/dev/null; then
-        log_msg "ERROR" "Failed to remove low_battery_breakthrough flag"
-      fi
       cur_b=$(_get_current_brightness)
       if [[ "$cur_b" -lt "$UPM_BRIGHTNESS_DEFAULT" ]]; then
         log_msg "INFO" \
           "Charging detected, bumping brightness to $UPM_BRIGHTNESS_DEFAULT."
-        upm_cmd_bright "$UPM_BRIGHTNESS_DEFAULT" "$UPM_INVOKE_AUTO"
+        if [[ "$is_dry_run" == true ]]; then
+          log_msg "WARN" "(DRY RUN) Would bump brightness."
+        else
+          upm_cmd_bright "$UPM_BRIGHTNESS_DEFAULT" "$UPM_INVOKE_AUTO" || true
+        fi
       fi
     fi
   fi
@@ -1029,7 +1098,11 @@ upm_check_and_fire_battery_hooks() {
     if [[ "$cur_b" -gt "$UPM_BRIGHTNESS_LOW_BATT" ]]; then
       log_msg "WARN" \
         "Low battery limit. Forcing brightness to $UPM_BRIGHTNESS_LOW_BATT."
-      upm_cmd_bright "$UPM_BRIGHTNESS_LOW_BATT" "$UPM_INVOKE_AUTO"
+      if [[ "$is_dry_run" == true ]]; then
+        log_msg "WARN" "(DRY RUN) Would dim brightness."
+      else
+        upm_cmd_bright "$UPM_BRIGHTNESS_LOW_BATT" "$UPM_INVOKE_AUTO" || true
+      fi
     fi
   fi
 
@@ -1040,12 +1113,20 @@ upm_check_and_fire_battery_hooks() {
          && "$HW_BATT_CAP" -le "$th" ]]; then
         hook_script="${DIR_PATH_HOOKS}/upm_hook_batt_below_${th}.sh"
         log_msg "INFO" "Triggering hook: batt_below_${th}"
-        _run_hook "$hook_script"
+        if [[ "$is_dry_run" == true ]]; then
+          log_msg "WARN" "(DRY RUN) Would run batt_below_${th}"
+        else
+          _run_hook "$hook_script"
+        fi
       elif [[ "$LAST_BATT_LEVEL" -le "$th" \
            && "$HW_BATT_CAP" -gt "$th" ]]; then
         hook_script="${DIR_PATH_HOOKS}/upm_hook_batt_above_${th}.sh"
         log_msg "INFO" "Triggering hook: batt_above_${th}"
-        _run_hook "$hook_script"
+        if [[ "$is_dry_run" == true ]]; then
+          log_msg "WARN" "(DRY RUN) Would run batt_above_${th}"
+        else
+          _run_hook "$hook_script"
+        fi
       fi
     done
   fi
@@ -1104,19 +1185,28 @@ upm_evaluate_system_state() {
 upm_apply_system_state() {
   local target="$1"
   local is_dry_run="$2"
+  local monitor_pid="$$"
 
   upm_kill_timer_safely
 
   (
-    trap 'exit 0' SIGTERM SIGINT
+    local sleep_pid=""
+    trap '
+      if [ -n "${sleep_pid:-}" ]; then
+        kill "$sleep_pid" 2>/dev/null || true
+      fi
+      exit 0
+    ' SIGTERM SIGINT
     # Debounce: Wait before applying to prevent thrashing from rapid
     # state changes (e.g. plugging/unplugging).
     local d_sec="$UPM_BATT_STATE_DEBOUNCE_SEC"
     log_msg "INFO" \
       "[Debounce] Delaying state ($target) for ${d_sec}s..."
-    sleep "$d_sec"
+    sleep "$d_sec" &
+    sleep_pid=$!
+    wait "$sleep_pid" 2>/dev/null || true
     # Verify parent is still alive to prevent orphan execution
-    if ! kill -0 "$PPID" 2>/dev/null; then
+    if ! kill -0 "$monitor_pid" 2>/dev/null; then
       log_msg "DEBUG" "[Debounce] Parent gone. Aborting."
       exit 0
     fi
@@ -1133,9 +1223,9 @@ upm_apply_system_state() {
     fi
 
     if [[ "$target" == "$BATT_FREQ_MODE_POWER_SAVE" ]]; then
-      upm_cmd_power "$UPM_MODE_POWERSAVE" "$UPM_INVOKE_AUTO"
+      upm_cmd_power "$UPM_MODE_POWERSAVE" "$UPM_INVOKE_AUTO" || true
     elif [[ "$target" == "$BATT_FREQ_MODE_NORMAL" ]]; then
-      upm_cmd_power "$UPM_MODE_BALANCE" "$UPM_INVOKE_AUTO"
+      upm_cmd_power "$UPM_MODE_BALANCE" "$UPM_INVOKE_AUTO" || true
     fi
   ) &
   TIMER_PID=$!
@@ -1164,12 +1254,12 @@ upm_monitor_battery() {
   local p_ov b_ov lock_pid current_target
 
   # Best effort runtime dir creation.
-  mkdir -p /run/upm 2>/dev/null || true
-  chmod 755 /run/upm 2>/dev/null || true
+  mkdir -p "$DIR_PATH_RUN" 2>/dev/null || true
+  chmod 755 "$DIR_PATH_RUN" 2>/dev/null || true
 
   if [[ -f "$FILE_PATH_BATTERY_LOCK" ]]; then
-    lock_pid=$(cat "$FILE_PATH_BATTERY_LOCK")
-    if kill -0 "$lock_pid" 2>/dev/null; then
+    lock_pid=$(cat "$FILE_PATH_BATTERY_LOCK" 2>/dev/null || true)
+    if [[ -n "$lock_pid" ]] && kill -0 "$lock_pid" 2>/dev/null; then
       log_msg "ERROR" "Battery monitor is already running (PID: $lock_pid)."
       exit 1
     fi
@@ -1184,7 +1274,7 @@ upm_monitor_battery() {
   fi
 
   current_target="$BATT_FREQ_MODE_NORMAL"
-  BATT_FIFO_PATH="/run/upm/upm_events_$$.fifo"
+  BATT_FIFO_PATH="${DIR_PATH_RUN}/upm_events_$$.fifo"
 
   LAST_BATT_LEVEL=""
   LAST_IS_CHARGING=""
@@ -1193,7 +1283,7 @@ upm_monitor_battery() {
   HW_BATT_CAP="100"
   HW_IS_CHARGING="false"
 
-  rm -f "$BATT_FIFO_PATH" 2>/dev/null
+  rm -f "$BATT_FIFO_PATH" 2>/dev/null || true
   if ! mkfifo "$BATT_FIFO_PATH"; then
     log_msg "ERROR" "Failed to create FIFO at $BATT_FIFO_PATH"
     exit 1
@@ -1203,22 +1293,31 @@ upm_monitor_battery() {
   trap 'exit 0' SIGINT SIGTERM
 
   upm_read_hardware_sensors
-  upm_check_and_fire_battery_hooks
+  upm_check_and_fire_battery_hooks "$is_dry_run"
 
   # Boot Pre-flight and persistence recovery
-  if [[ "$HW_BATT_CAP" -le "$UPM_BATT_CAP_LOW" \
-     && "$HW_IS_CHARGING" == "false" ]]; then
-    log_msg "WARN" "Low battery on boot. Forcing powersave and low brightness."
-    upm_cmd_power "$UPM_MODE_POWERSAVE" "$UPM_INVOKE_AUTO"
-    upm_cmd_bright "$UPM_BRIGHTNESS_LOW_BATT" "$UPM_INVOKE_AUTO"
-  else
-    if [[ -f "$FILE_PATH_POWER_MANUAL_OVERRIDE" ]]; then
-      p_ov=$(cat "$FILE_PATH_POWER_MANUAL_OVERRIDE" 2>/dev/null)
-      [[ -n "$p_ov" ]] && upm_cmd_power "$p_ov" "$UPM_INVOKE_AUTO"
-    fi
-    if [[ -f "$FILE_PATH_BRIGHT_MANUAL_OVERRIDE" ]]; then
-      b_ov=$(cat "$FILE_PATH_BRIGHT_MANUAL_OVERRIDE" 2>/dev/null)
-      [[ -n "$b_ov" ]] && upm_cmd_bright "$b_ov" "$UPM_INVOKE_AUTO"
+  if [[ "$is_dry_run" != true ]]; then
+    if [[ "$HW_BATT_CAP" -le "$UPM_BATT_CAP_LOW" \
+       && "$HW_IS_CHARGING" == "false" \
+       && ! -f "$FILE_PATH_LOW_BATT_BREAKTHROUGH" ]]; then
+      log_msg "WARN" \
+        "Low battery on boot. Forcing powersave and low brightness."
+      upm_cmd_power "$UPM_MODE_POWERSAVE" "$UPM_INVOKE_AUTO" || true
+      upm_cmd_bright "$UPM_BRIGHTNESS_LOW_BATT" "$UPM_INVOKE_AUTO" || true
+      current_target="$BATT_FREQ_MODE_POWER_SAVE"
+    else
+      if [[ -f "$FILE_PATH_POWER_MANUAL_OVERRIDE" ]]; then
+        p_ov=$(cat "$FILE_PATH_POWER_MANUAL_OVERRIDE" 2>/dev/null || true)
+        if [[ -n "$p_ov" ]]; then
+          upm_cmd_power "$p_ov" "$UPM_INVOKE_AUTO" || true
+        fi
+      fi
+      if [[ -f "$FILE_PATH_BRIGHT_MANUAL_OVERRIDE" ]]; then
+        b_ov=$(cat "$FILE_PATH_BRIGHT_MANUAL_OVERRIDE" 2>/dev/null || true)
+        if [[ -n "$b_ov" ]]; then
+          upm_cmd_bright "$b_ov" "$UPM_INVOKE_AUTO" || true
+        fi
+      fi
     fi
   fi
 
@@ -1244,7 +1343,7 @@ upm_monitor_battery() {
 
   while read -r line; do
     upm_read_hardware_sensors
-    upm_check_and_fire_battery_hooks
+    upm_check_and_fire_battery_hooks "$is_dry_run"
 
     local new_target
     new_target=$(upm_evaluate_system_state "$current_target")
@@ -1285,7 +1384,7 @@ _atomic_write_flag() {
   if ! { printf '%s\n' "$value" > "$tmp" \
     && mv -f "$tmp" "$file"; }; then
     log_msg "ERROR" "Failed to write flag: $file"
-    rm -f "$tmp" 2>/dev/null
+    rm -f "$tmp" 2>/dev/null || true
   fi
 }
 
@@ -1358,9 +1457,10 @@ _upm_handle_manual_override() {
     _get_batt_path
     batt_path="$SYS_PATH_BATT"
     if [[ -n "$batt_path" && -f "$batt_path/capacity" ]]; then
-      batt_cap=$(cat "$batt_path/capacity" 2>/dev/null \
-        || printf '%s\n' "$UPM_BATT_CAP_FULL")
-      status=$(cat "$batt_path/status" 2>/dev/null)
+      batt_cap=$(cat "$batt_path/capacity" 2>/dev/null || true)
+      [[ "$batt_cap" =~ ^[0-9]+$ ]] || batt_cap="$UPM_BATT_CAP_FULL"
+      status=$(cat "$batt_path/status" 2>/dev/null || true)
+      [ -n "$status" ] || status="$UPM_BATT_STATE_DISCHARGING"
     else
       batt_cap="$UPM_BATT_CAP_FULL"
       status="$UPM_BATT_STATE_DISCHARGING"
@@ -1398,13 +1498,12 @@ _upm_handle_manual_override() {
 #   0 on success.
 # ==============================================================================
 upm_cmd_power() {
-  local target="$1"
+  local target="${1:-}"
   local is_auto="${2:-$UPM_INVOKE_MANUAL}"
   local flag_file="$FILE_PATH_POWER_MANUAL_OVERRIDE"
   local hw_max
-  _upm_handle_manual_override "$is_auto" "power"
-  _ensure_upm_state_dir
   if [[ "$target" == "$UPM_MODE_POWERSAVE" ]]; then
+    _ensure_upm_state_dir
     log_msg "INFO" "Setting CPU power mode to powersave (1.5GHz)"
     # Best effort sysfs writes.
     if ! { printf '%s\n' "$UPM_CPU_FREQ_POWERSAVE" \
@@ -1416,9 +1515,11 @@ upm_cmd_power() {
     fi
     _run_hook "$HOOK_FREQ_POWERSAVE"
   elif [[ "$target" == "$UPM_MODE_BALANCE" ]]; then
+    _upm_handle_manual_override "$is_auto" "power"
+    _ensure_upm_state_dir
     log_msg "INFO" "Setting CPU power mode to balance (2.4GHz)"
     hw_max=$(cat "$DIR_PATH_CPU_POLICY/cpuinfo_max_freq" 2>/dev/null) || true
-    [[ -z "$hw_max" ]] && hw_max="$UPM_CPU_FREQ_MAX"
+    [[ -n "$hw_max" ]] || hw_max="$UPM_CPU_FREQ_MAX"
     # Best effort sysfs writes.
     if ! { printf '%s\n' "$hw_max" \
       > "$DIR_PATH_CPU_POLICY/scaling_max_freq"; } 2>/dev/null; then
@@ -1454,19 +1555,18 @@ upm_cmd_power() {
 #   0 on success.
 # ==============================================================================
 upm_cmd_bright() {
-  local target="$1"
+  local target="${1:-}"
   local is_auto="${2:-$UPM_INVOKE_MANUAL}"
   local flag_file="$FILE_PATH_BRIGHT_MANUAL_OVERRIDE"
   local bl_path max_b cur_b new_b
-  _upm_handle_manual_override "$is_auto" "bright"
-  _ensure_upm_state_dir
   _get_backlight_path
   bl_path="$SYS_PATH_BACKLIGHT"
   if [[ -z "$bl_path" ]]; then
     log_msg "ERROR" "Backlight path not found."
     return 1
   fi
-  max_b=$(cat "$bl_path/max_brightness" 2>/dev/null || printf '%s\n' "9")
+  max_b=$(cat "$bl_path/max_brightness" 2>/dev/null || true)
+  [ -n "$max_b" ] || max_b="9"
   cur_b=$(_get_current_brightness)
   new_b="$cur_b"
 
@@ -1488,6 +1588,11 @@ upm_cmd_bright() {
     new_b=1
     log_msg "INFO" "Brightness clamped to minimum (1)"
   fi
+
+  if [[ "$new_b" -gt "$UPM_BRIGHTNESS_LOW_BATT" ]]; then
+    _upm_handle_manual_override "$is_auto" "bright"
+  fi
+  _ensure_upm_state_dir
 
   log_msg "INFO" "Setting brightness to $new_b"
   # Best effort sysfs writes.
@@ -1593,7 +1698,7 @@ main() {
     UPM_BATT_STATE_DEBOUNCE_SEC=5
   fi
 
-  case "$1" in
+  case "${1:-}" in
     enable) check_root; upm_enable ;;
     disable) check_root; upm_disable ;;
     start) check_root; upm_start ;;
@@ -1606,7 +1711,7 @@ main() {
     disable_debug_msg) check_root; upm_disable_debug_msg ;;
     time)
       check_root
-      if [ -z "$2" ]; then
+      if [ -z "${2:-}" ]; then
         log_msg "ERROR" "Missing time parameter. Usage: upm time <seconds>"
       else
         upm_set_time "$2"
@@ -1618,10 +1723,10 @@ main() {
     dry_run_monitor_power_key) check_root; upm_monitor_power_key true ;;
     monitor_battery) check_root; upm_monitor_battery false ;;
     dry_run_monitor_battery) check_root; upm_monitor_battery true ;;
-    power) check_root; upm_cmd_power "$2" ;;
-    bright) check_root; upm_cmd_bright "$2" ;;
+    power) check_root; upm_cmd_power "${2:-}" ;;
+    bright) check_root; upm_cmd_bright "${2:-}" ;;
     test_logic)
-      if [ -z "$5" ]; then
+      if [ -z "${5:-}" ]; then
         echo "Usage: upm test_logic <bl_power> <has_ext> <batt_cap>" \
           "<is_charging>"
         exit 1
@@ -1632,4 +1737,6 @@ main() {
   esac
 }
 
-main "$@"
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+  main "$@"
+fi

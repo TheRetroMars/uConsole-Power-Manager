@@ -1,0 +1,8 @@
+#!/bin/bash
+set -euo pipefail
+
+printf 'who %s\n' "$*" >> "${UPM_MOCK_LOG:-/dev/null}"
+if [ "${UPM_MOCK_WHO_EMPTY:-false}" = "true" ]; then
+  exit 0
+fi
+printf '%s\n' "${UPM_MOCK_WHO:-testuser tty1}"
