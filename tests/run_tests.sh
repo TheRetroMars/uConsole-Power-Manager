@@ -8,11 +8,13 @@ shell_files=()
 for f in \
   "$REPO_ROOT/install.sh" \
   "$REPO_ROOT/install_usm.sh" \
+  "$REPO_ROOT/install_kernel_mon.sh" \
   "$REPO_ROOT"/src/*.sh \
   "$REPO_ROOT"/src/hooks/*.sh \
   "$REPO_ROOT"/tests/*.sh \
   "$REPO_ROOT"/tests/lib/*.sh \
   "$REPO_ROOT"/tests/cases/*.sh \
+  "$REPO_ROOT"/tests/manual/*.sh \
   "$REPO_ROOT"/tests/mocks/*; do
   if [ -f "$f" ]; then
     shell_files+=("$f")
@@ -62,7 +64,11 @@ for f in "${length_files[@]}"; do
 done
 
 printf '=== 4. Repository permission check (no +x) ===\n'
-exec_files=$(find "$REPO_ROOT/src" "$REPO_ROOT/tests" -type f -perm /111)
+perm_dirs=("$REPO_ROOT/src" "$REPO_ROOT/tests")
+if [ -d "$REPO_ROOT/kernel" ]; then
+  perm_dirs+=("$REPO_ROOT/kernel")
+fi
+exec_files=$(find "${perm_dirs[@]}" -type f -perm /111)
 if [ -n "$exec_files" ]; then
   printf 'FAIL [exec bit set]:\n%s\n' "$exec_files"
   overall_rc=1
