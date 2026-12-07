@@ -1,6 +1,5 @@
 [Unit]
 Description=uConsole Power Key Monitor
-After=multi-user.target
 StartLimitIntervalSec=300
 StartLimitBurst=5
 

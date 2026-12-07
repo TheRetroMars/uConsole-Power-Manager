@@ -1,6 +1,6 @@
 [Unit]
 Description=uConsole Battery Monitor
-After=multi-user.target
+After=network.target ssh.service
 StartLimitIntervalSec=300
 StartLimitBurst=5
 

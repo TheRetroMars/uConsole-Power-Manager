@@ -3,6 +3,18 @@ set -euo pipefail
 
 # UPM Installer.
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+WITH_KERNEL_MON="false"
+for arg in "$@"; do
+  case "$arg" in
+    --with-kernel-mon) WITH_KERNEL_MON="true" ;;
+    *)
+      echo "ERROR: Unknown option: $arg"
+      exit 1
+      ;;
+  esac
+done
+
 check_root() {
   if [ "$EUID" -ne 0 ]; then
     echo "Please run as root (sudo bash install.sh)"
@@ -231,12 +243,20 @@ if [ "$EUID" -ne 0 ]; then
 fi
 echo "Stopping and disabling service..."
 /usr/local/bin/upm disable || true
+if [ -d /sys/module/upm_mon ]; then
+  if ! modprobe -r upm_mon 2>/dev/null; then
+    echo "WARN: upm_mon is still in use; reboot to finish unload."
+  fi
+fi
+rm -f /lib/modules/*/extra/upm_mon.ko*
+depmod -a 2>/dev/null || true
 rm -f /etc/systemd/system/upm_power_key_monitor.service
 rm -f /etc/systemd/system/upm_batt_monitor.service
 systemctl daemon-reload || true
 echo "Removing files..."
-rm -rf /etc/upm
-rm -rf /opt/upm
+rm -f /etc/upm/upm.conf.new
+rm -f /opt/upm/upm.version /opt/upm/upm-mon.version
+echo "Preserved /etc/upm/upm.conf and /opt/upm/hooks (if present)."
 rm -rf /var/lib/upm
 rm -rf /run/upm
 rm -f /var/log/upm.log
@@ -294,4 +314,9 @@ install_files
 install_services
 generate_uninstaller
 install_usm
+if [ "$WITH_KERNEL_MON" = "true" ]; then
+  if ! bash "${SCRIPT_DIR}/install_kernel_mon.sh" --no-start; then
+    echo "WARN: Optional kernel monitor install failed; userspace mode."
+  fi
+fi
 prompt_start

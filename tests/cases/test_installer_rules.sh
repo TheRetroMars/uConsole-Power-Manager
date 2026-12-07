@@ -40,7 +40,10 @@ for target in \
   "/etc/polkit-1/rules.d/99-upm-pishutdown.rules" \
   "/etc/systemd/system/upm_power_key_monitor.service" \
   "/etc/systemd/system/upm_batt_monitor.service" \
-  ".local/fakebin/grep"
+  ".local/fakebin/grep" \
+  "modprobe -r upm_mon" \
+  "/lib/modules/*/extra/upm_mon.ko*" \
+  "depmod -a"
 do
   assert_contains "$uninst_body" "$target" \
     "generate_uninstaller removes $target"
