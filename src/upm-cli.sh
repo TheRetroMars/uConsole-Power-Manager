@@ -13,6 +13,8 @@ readonly FILE_PATH_BATTERY_LOCK="${DIR_PATH_RUN}/upm_battery.lock"
 readonly DIR_PATH_SYS="${UPM_SYS_DIR:-/sys}"
 readonly DIR_PATH_CPU_POLICY=\
 "${DIR_PATH_SYS}/devices/system/cpu/cpufreq/policy0"
+readonly DIR_PATH_UPM_MON="${DIR_PATH_SYS}/class/upm_mon/upm_mon0"
+readonly UPM_MON_SUPPORTED_API_MAJOR="1"
 readonly DIR_PATH_RUN_USER="${UPM_RUN_USER_DIR:-/run/user}"
 readonly FILE_PATH_DEVICE_MODEL=\
 "${UPM_DEVICE_MODEL_FILE:-/proc/device-tree/model}"
@@ -26,6 +28,7 @@ readonly HOOK_HOLD_5S="${DIR_PATH_HOOKS}/upm_hook_hold_5s.sh"
 readonly HOOK_HOLD_10S="${DIR_PATH_HOOKS}/upm_hook_hold_10s.sh"
 readonly HOOK_FREQ_POWERSAVE="${DIR_PATH_HOOKS}/upm_hook_freq_powersave.sh"
 readonly HOOK_FREQ_RESTORE="${DIR_PATH_HOOKS}/upm_hook_freq_restore.sh"
+readonly HOOK_VOLTAGE_SAG="${DIR_PATH_HOOKS}/upm_hook_voltage_sag.sh"
 
 # --- 3. Timing & Modes ---
 
@@ -46,6 +49,8 @@ readonly FILE_PATH_BRIGHT_MANUAL_OVERRIDE=\
 "${DIR_PATH_UPM_STATE}/bright_manual_override"
 readonly FILE_PATH_LOW_BATT_BREAKTHROUGH=\
 "${DIR_PATH_UPM_STATE}/low_battery_breakthrough"
+readonly FILE_PATH_KMON_STATE=\
+"${DIR_PATH_UPM_STATE}/kernel_mon.state"
 
 readonly UPM_MODE_POWERSAVE="powersave"
 readonly UPM_MODE_BALANCE="balance"
@@ -86,6 +91,12 @@ SYS_PATH_BATT=""
 UPM_ENABLE_DEBUG="${UPM_ENABLE_DEBUG:-false}"
 UPM_LONG_PRESS_SEC="${UPM_LONG_PRESS_SEC:-10}"
 UPM_BATT_STATE_DEBOUNCE_SEC="${UPM_BATT_STATE_DEBOUNCE_SEC:-5}"
+UPM_ENABLE_KERNEL_MON="${UPM_ENABLE_KERNEL_MON:-auto}"
+UPM_MON_ACTIVE="false"
+KMON_STATE_MARKED_RUNNING="false"
+LAST_UPM_MON_ALERTS="0"
+BATT_CLEAN_EXIT="false"
+BATT_IS_DRY_RUN="false"
 LAST_BATT_LEVEL=""
 LAST_IS_CHARGING=""
 HW_BL_POWER="0"
@@ -319,12 +330,29 @@ _get_batt_path() {
 # ==============================================================================
 upm_notify_user() {
   local msg="$1"
-  local user
-  user=$(who | awk 'NR==1 {print $1}' || true)
+  local user=""
+  if [ "${UPM_DISABLE_LOGINCTL:-false}" != "true" ] && \
+     command -v loginctl >/dev/null 2>&1; then
+    local sid sstate suser
+    while read -r sid _ suser _; do
+      [ -z "${sid:-}" ] && continue
+      [ -z "${suser:-}" ] || [ "$suser" = "root" ] && continue
+      sstate=$(loginctl show-session "$sid" -p State --value \
+        2>/dev/null || true)
+      if [ "$sstate" = "active" ]; then
+        user="$suser"
+        break
+      fi
+    done < <(loginctl list-sessions --no-legend 2>/dev/null || true)
+  fi
+  if [ -z "$user" ]; then
+    user=$(who | awk 'NR==1 {print $1}' || true)
+  fi
   [ -z "$user" ] && return 0
   local uid
   uid=$(id -u "$user" 2>/dev/null || true)
   [ -z "$uid" ] && return 0
+  [ "$uid" = "0" ] && return 0
 
   local dbus_addr="unix:path=${DIR_PATH_RUN_USER}/$uid/bus"
   if [ -S "${DIR_PATH_RUN_USER}/$uid/bus" ]; then
@@ -548,6 +576,23 @@ upm_status() {
   log_msg "INFO" "Current Configuration ($FILE_PATH_CONF):"
   while read -r line; do log_msg "INFO" "  $line"; done < "$FILE_PATH_CONF"
   echo ""
+  log_msg "INFO" "Kernel Monitor (upm_mon.ko):"
+  log_msg "INFO" "  Mode: $UPM_ENABLE_KERNEL_MON"
+  local kstate="missing"
+  if [ -r "$FILE_PATH_KMON_STATE" ]; then
+    kstate=$(cat "$FILE_PATH_KMON_STATE" 2>/dev/null || echo "unreadable")
+  fi
+  log_msg "INFO" "  State File ($FILE_PATH_KMON_STATE): $kstate"
+  if [ -r "$DIR_PATH_UPM_MON/api_version" ]; then
+    local kver kstat
+    kver=$(cat "$DIR_PATH_UPM_MON/api_version" 2>/dev/null || echo "unknown")
+    kstat=$(cat "$DIR_PATH_UPM_MON/status" 2>/dev/null || echo "unknown")
+    log_msg "INFO" "  Module: Loaded (api_version=$kver)"
+    log_msg "INFO" "  Status: $kstat"
+  else
+    log_msg "INFO" "  Module: Not Loaded"
+  fi
+  echo ""
   log_msg "INFO" "Systemd Service Status:"
   sudo systemctl status "$SERVICE_POWER" "$SERVICE_BATT" --no-pager || true
 }
@@ -747,6 +792,11 @@ upm_power_key_cleanup() {
 upm_batt_cleanup() {
   set +e
   log_msg "INFO" "Caught exit signal, running battery monitor cleanup..."
+  if [ "${BATT_CLEAN_EXIT:-false}" = "true" ] && \
+     [ "${KMON_STATE_MARKED_RUNNING:-false}" = "true" ] && \
+     [ "${BATT_IS_DRY_RUN:-false}" != "true" ]; then
+    _upm_write_kmon_state "clean_ok" || true
+  fi
   upm_kill_timer_safely
   if [ -n "${BATT_UDEV_PID:-}" ]; then
     kill "$BATT_UDEV_PID" 2>/dev/null || true
@@ -1232,6 +1282,178 @@ upm_apply_system_state() {
 }
 
 # ==============================================================================
+# _upm_write_kmon_state
+#
+# Atomically writes kernel monitor state and flushes it to persistent storage.
+# ==============================================================================
+_upm_write_kmon_state() {
+  local val="$1"
+  local tmp="${FILE_PATH_KMON_STATE}.tmp.$$"
+  if ! mkdir -p "$DIR_PATH_UPM_STATE" 2>/dev/null; then
+    log_msg "ERROR" "Failed to create state dir: $DIR_PATH_UPM_STATE"
+    return 1
+  fi
+  if ! { printf '%s\n' "$val" > "$tmp" \
+    && mv -f "$tmp" "$FILE_PATH_KMON_STATE"; }; then
+    log_msg "ERROR" "Failed to write kernel_mon state: $val"
+    rm -f "$tmp" 2>/dev/null || true
+    return 1
+  fi
+  sync "$FILE_PATH_KMON_STATE" "$DIR_PATH_UPM_STATE" 2>/dev/null \
+    || sync || true
+  return 0
+}
+
+# ==============================================================================
+# upm_reset_kernel_mon
+#
+# Manually resets the kernel monitor closed-loop state back to clean_ok.
+# ==============================================================================
+upm_reset_kernel_mon() {
+  if ! _upm_write_kmon_state "clean_ok"; then
+    log_msg "ERROR" "Failed to reset $FILE_PATH_KMON_STATE."
+    exit 1
+  fi
+  log_msg "INFO" "Reset $FILE_PATH_KMON_STATE to clean_ok."
+}
+
+# ==============================================================================
+# _upm_probe_kernel_mon
+#
+# Handles 3-state closed-loop loading, API version negotiation, and fallback.
+# ==============================================================================
+_upm_probe_kernel_mon() {
+  local is_dry_run="${1:-false}"
+  UPM_MON_ACTIVE="false"
+  KMON_STATE_MARKED_RUNNING="false"
+
+  if [ "$UPM_ENABLE_KERNEL_MON" = "false" ]; then
+    log_msg "INFO" "Kernel monitor disabled by configuration."
+    return 0
+  fi
+
+  if ! modinfo upm_mon >/dev/null 2>&1; then
+    if [ "$UPM_ENABLE_KERNEL_MON" = "true" ]; then
+      log_msg "WARN" "upm_mon.ko not installed; falling back to userspace."
+    else
+      log_msg "INFO" "upm_mon.ko not installed; running in userspace mode."
+    fi
+    return 0
+  fi
+
+  local cur_state=""
+  if [ -r "$FILE_PATH_KMON_STATE" ]; then
+    cur_state=$(cat "$FILE_PATH_KMON_STATE" 2>/dev/null || true)
+  fi
+
+  if [ "$is_dry_run" != true ]; then
+    if [ -r "$DIR_PATH_UPM_MON/api_version" ]; then
+      if ! _upm_write_kmon_state "running"; then
+        log_msg "ERROR" "Cannot persist running state; skipping upm_mon."
+        return 0
+      fi
+      KMON_STATE_MARKED_RUNNING="true"
+    else
+      if [ "$cur_state" != "clean_ok" ]; then
+        log_msg "ERROR" \
+          "Refusing to load upm_mon.ko (state='${cur_state:-missing}')."
+        log_msg "ERROR" \
+          "Inspect logs and run 'sudo upm reset_kernel_mon' to re-enable."
+        return 0
+      fi
+      if ! _upm_write_kmon_state "loading"; then
+        log_msg "ERROR" "Failed to persist loading state; aborting modprobe."
+        return 0
+      fi
+      if ! modprobe -b upm_mon 2>/dev/null; then
+        log_msg "ERROR" "modprobe -b upm_mon failed; falling back to userspace."
+        return 0
+      fi
+      if [ ! -r "$DIR_PATH_UPM_MON/api_version" ]; then
+        log_msg "ERROR" "upm_mon loaded but sysfs missing; falling back."
+        return 0
+      fi
+      if ! _upm_write_kmon_state "running"; then
+        log_msg "ERROR" "Cannot persist running state; skipping upm_mon."
+        return 0
+      fi
+      KMON_STATE_MARKED_RUNNING="true"
+    fi
+  fi
+
+  if [ ! -r "$DIR_PATH_UPM_MON/api_version" ]; then
+    if [ "$UPM_ENABLE_KERNEL_MON" = "true" ]; then
+      log_msg "WARN" "upm_mon sysfs unavailable; falling back to userspace."
+    else
+      log_msg "INFO" "upm_mon sysfs unavailable; running in userspace mode."
+    fi
+    return 0
+  fi
+
+  local api_ver major_ver
+  api_ver=$(cat "$DIR_PATH_UPM_MON/api_version" 2>/dev/null || true)
+  major_ver="${api_ver%%.*}"
+  if [ "$major_ver" != "$UPM_MON_SUPPORTED_API_MAJOR" ]; then
+    log_msg "WARN" "Unsupported upm_mon api_version='$api_ver'; fallback."
+    return 0
+  fi
+
+  local kstat="" alerts="0"
+  if [ -r "$DIR_PATH_UPM_MON/status" ]; then
+    IFS= read -r kstat < "$DIR_PATH_UPM_MON/status" || true
+    if [[ "$kstat" =~ alerts=([0-9]+) ]]; then
+      alerts="${BASH_REMATCH[1]}"
+    fi
+  fi
+  LAST_UPM_MON_ALERTS="$alerts"
+
+  if [ "$is_dry_run" = true ]; then
+    log_msg "INFO" \
+      "(DRY RUN) upm_mon state=${cur_state:-missing} api=$api_ver [$kstat]"
+    UPM_MON_ACTIVE="true"
+    return 0
+  fi
+
+  if ! { printf '1\n' > "$DIR_PATH_UPM_MON/enable"; } 2>/dev/null; then
+    log_msg "ERROR" "Failed to enable upm_mon at $DIR_PATH_UPM_MON/enable."
+    return 0
+  fi
+  UPM_MON_ACTIVE="true"
+  log_msg "INFO" "Kernel monitor active (api_version=$api_ver)."
+}
+
+# ==============================================================================
+# upm_handle_voltage_sag_alert
+#
+# Handles kernel voltage-sag uevent fast path with alert_count deduplication.
+# ==============================================================================
+upm_handle_voltage_sag_alert() {
+  local is_dry_run="${1:-false}"
+  [ "${UPM_MON_ACTIVE:-false}" = "true" ] || return 0
+  if [ ! -r "$DIR_PATH_UPM_MON/status" ]; then
+    log_msg "WARN" "upm_mon sysfs vanished; degrading to userspace."
+    UPM_MON_ACTIVE="false"
+    return 0
+  fi
+  local kstat="" alerts="0"
+  IFS= read -r kstat < "$DIR_PATH_UPM_MON/status" || true
+  if [[ "$kstat" =~ alerts=([0-9]+) ]]; then
+    alerts="${BASH_REMATCH[1]}"
+  fi
+  if [ "$alerts" -le "${LAST_UPM_MON_ALERTS:-0}" ]; then
+    return 0
+  fi
+  LAST_UPM_MON_ALERTS="$alerts"
+  if [ "$is_dry_run" = true ]; then
+    log_msg "WARN" "(DRY RUN) Voltage sag alert (alerts=$alerts, $kstat)"
+    return 0
+  fi
+  log_msg "WARN" "Kernel voltage-sag throttle triggered ($kstat)"
+  upm_notify_user "Voltage sag detected: CPU frequency throttled."
+  _run_hook "$HOOK_VOLTAGE_SAG"
+}
+
+# ==============================================================================
 # upm_monitor_battery
 #
 # Monitors battery state and adjusts CPU frequency.
@@ -1252,6 +1474,9 @@ upm_apply_system_state() {
 upm_monitor_battery() {
   local is_dry_run="${1:-false}"
   local p_ov b_ov lock_pid current_target
+  BATT_CLEAN_EXIT="false"
+  BATT_IS_DRY_RUN="$is_dry_run"
+  KMON_STATE_MARKED_RUNNING="false"
 
   # Best effort runtime dir creation.
   mkdir -p "$DIR_PATH_RUN" 2>/dev/null || true
@@ -1290,8 +1515,9 @@ upm_monitor_battery() {
   fi
 
   trap 'upm_batt_cleanup' EXIT
-  trap 'exit 0' SIGINT SIGTERM
+  trap 'BATT_CLEAN_EXIT="true"; exit 0' SIGINT SIGTERM
 
+  _upm_probe_kernel_mon "$is_dry_run"
   upm_read_hardware_sensors
   upm_check_and_fire_battery_hooks "$is_dry_run"
 
@@ -1328,10 +1554,6 @@ upm_monitor_battery() {
     current_target="$init_target"
   fi
 
-  stdbuf -oL udevadm monitor --subsystem-match=power_supply \
-    --subsystem-match=drm > "$BATT_FIFO_PATH" 2>/dev/null &
-  BATT_UDEV_PID=$!
-
   local bl_path
   _get_backlight_path
   bl_path="$SYS_PATH_BACKLIGHT"
@@ -1341,7 +1563,36 @@ upm_monitor_battery() {
     BATT_INOTIFY_PID=$!
   fi
 
+  local udev_args=(monitor --kernel --subsystem-match=power_supply
+    --subsystem-match=drm)
+  if [ "$UPM_ENABLE_KERNEL_MON" != "false" ]; then
+    udev_args+=(--subsystem-match=upm_mon)
+  fi
+  (
+    udev_child=""
+    trap 'kill "$udev_child" 2>/dev/null || true; exit 0' SIGTERM SIGINT
+    stdbuf -oL udevadm "${udev_args[@]}" > "$BATT_FIFO_PATH" 2>/dev/null &
+    udev_child=$!
+    wait "$udev_child" 2>/dev/null || true
+    if [ -n "${BATT_INOTIFY_PID:-}" ]; then
+      kill "$BATT_INOTIFY_PID" 2>/dev/null || true
+    fi
+  ) &
+  BATT_UDEV_PID=$!
+
   while read -r line; do
+    if [[ "$line" == *"(upm_mon)"* ]]; then
+      if [[ "$line" == *" change "* ]]; then
+        upm_handle_voltage_sag_alert "$is_dry_run"
+      elif [[ "$line" == *" remove "* ]]; then
+        log_msg "WARN" "upm_mon removed; degrading to userspace."
+        UPM_MON_ACTIVE="false"
+      elif [[ "$line" == *" add "* ]]; then
+        log_msg "INFO" "upm_mon hot-added; run 'upm restart' to attach."
+      fi
+      continue
+    fi
+
     upm_read_hardware_sensors
     upm_check_and_fire_battery_hooks "$is_dry_run"
 
@@ -1641,6 +1892,7 @@ print_help() {
   echo "  time <seconds>          Set long-press trigger time."
   echo "  enable_debug_msg        Enable debug output in logs."
   echo "  disable_debug_msg       Disable debug output in logs."
+  echo "  reset_kernel_mon        Reset upm_mon closed-loop state."
   echo "  status                  Display configuration and status."
   echo "  version                 Print version."
   echo ""
@@ -1672,6 +1924,7 @@ main() {
   # Load Configuration
   UPM_LONG_PRESS_SEC=10
   UPM_BATT_STATE_DEBOUNCE_SEC=5
+  UPM_ENABLE_KERNEL_MON="auto"
   if [ -f "$FILE_PATH_CONF" ]; then
     # shellcheck disable=SC1090
     source "$FILE_PATH_CONF"
@@ -1698,6 +1951,11 @@ main() {
     UPM_BATT_STATE_DEBOUNCE_SEC=5
   fi
 
+  case "$UPM_ENABLE_KERNEL_MON" in
+    auto|true|false) ;;
+    *) UPM_ENABLE_KERNEL_MON="auto" ;;
+  esac
+
   case "${1:-}" in
     enable) check_root; upm_enable ;;
     disable) check_root; upm_disable ;;
@@ -1709,6 +1967,7 @@ main() {
     flash_test) check_root; upm_backlight_flash ;;
     enable_debug_msg) check_root; upm_enable_debug_msg ;;
     disable_debug_msg) check_root; upm_disable_debug_msg ;;
+    reset_kernel_mon) check_root; upm_reset_kernel_mon ;;
     time)
       check_root
       if [ -z "${2:-}" ]; then

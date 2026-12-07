@@ -106,6 +106,30 @@ test_notify_user() {
   assert_rc "0" "$rc" "upm_notify_user with id -u failure returns 0"
   assert_not_contains "$(cat "$UPM_MOCK_LOG")" "notify-send" \
     "id -u failure skips notify-send"
+
+  # loginctl root session and uid=0 are rejected safely
+  : > "$UPM_MOCK_LOG"
+  rc=0
+  UPM_MOCK_LOGINCTL_SESSIONS="1 0 root seat0" \
+    UPM_MOCK_WHO_EMPTY="false" UPM_MOCK_WHO="root tty1" \
+    UPM_MOCK_UID="0" UPM_MOCK_ID_RC="0" bash -c '
+      source "$1"
+      upm_notify_user "test root reject"
+    ' _ "$REPO_ROOT/src/upm-cli.sh" >/dev/null 2>&1 || rc=$?
+  assert_rc "0" "$rc" "upm_notify_user rejects root uid=0 safely"
+  assert_not_contains "$(cat "$UPM_MOCK_LOG")" "notify-send" \
+    "root uid=0 skips notify-send"
+
+  # loginctl active non-root session resolves cleanly without fallback
+  : > "$UPM_MOCK_LOG"
+  rc=0
+  UPM_MOCK_LOGINCTL_SESSIONS="2 1000 pi seat0" \
+    UPM_MOCK_LOGINCTL_STATE="active" \
+    UPM_MOCK_WHO_EMPTY="true" UPM_MOCK_UID="1000" bash -c '
+      source "$1"
+      upm_notify_user "test loginctl active"
+    ' _ "$REPO_ROOT/src/upm-cli.sh" >/dev/null 2>&1 || rc=$?
+  assert_rc "0" "$rc" "upm_notify_user active loginctl session returns 0"
 }
 
 test_high_risk_hooks() {

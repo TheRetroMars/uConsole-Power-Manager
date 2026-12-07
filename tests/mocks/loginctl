@@ -1,0 +1,14 @@
+#!/bin/bash
+set -euo pipefail
+
+case "${1:-}" in
+  list-sessions)
+    if [ -n "${UPM_MOCK_LOGINCTL_SESSIONS:-}" ]; then
+      printf '%s\n' "$UPM_MOCK_LOGINCTL_SESSIONS"
+    fi
+    ;;
+  show-session)
+    printf '%s\n' "${UPM_MOCK_LOGINCTL_STATE:-active}"
+    ;;
+esac
+exit 0
