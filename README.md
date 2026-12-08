@@ -22,18 +22,27 @@ fixes the power button long-press freeze issue.
 The install script will automatically install required packages (`evtest`,
 `i2c-tools`, `inotify-tools`, `mako-notifier`, `libnotify-bin`).
 
-*   **Quick Install:**
+*   **Quick Install (Pure Bash):**
     ```bash
     sudo bash install.sh
     ```
-    After installation, two background services will start automatically:
+    The services are enabled for boot (prompted to start immediately):
     1.  `upm_power_key_monitor.service`: Handles the power button events.
     2.  `upm_batt_monitor.service`: Handles battery monitoring and CPU scaling.
 
-*   **Complete Removal:**
+*   **Optional Kernel Monitor (CM5, 4KB page-size kernel):**
+    ```bash
+    sudo bash install.sh --with-kernel-mon
+    ```
+    Or install standalone later via `sudo bash install_kernel_mon.sh`.
+    Default `sudo bash install.sh` stays 100% pure Bash.
+
+*   **Uninstall:**
     ```bash
     sudo upm-uninstall
     ```
+    Removes services, binaries, and `upm_mon.ko`, while preserving
+    `/etc/upm/upm.conf` and `/opt/upm/hooks/` by default.
 
 ## 💻 CLI Commands
 
@@ -43,7 +52,8 @@ You can use the `upm` command in your terminal to control the system.
 *   `upm enable` / `upm disable`: Turn auto-start on boot on or off.
 *   `upm start` / `upm stop`: Start or stop the background services now.
 *   `upm restart`: Restart the services (run this after changing settings).
-*   `upm status`: Show the current status of the services.
+*   `upm status`: Show current configuration, `upm_mon.ko`, and services.
+*   `sudo upm reset_kernel_mon`: Reset `upm_mon` closed-loop state.
 
 ### Development and Testing
 *   `upm time <seconds>`: Set the long-press shutdown time (10 to 30 seconds).
@@ -53,20 +63,26 @@ You can use the `upm` command in your terminal to control the system.
     It will send desktop notifications to show what it is doing.
 *   `upm test_logic <bl_power> <ext> <batt> <chg>`: Test the power save logic.
     You can use this to quickly test the rules without waiting for 5 seconds.
+*   `bash tests/run_tests.sh`: Run offline syntax, lint, and mock tests.
+*   `sudo bash tests/manual/test_upm_mon_{load_unload,verify,functional}.sh`:
+    Run CM5 on-device manual tests for `upm_mon.ko` (not auto-run).
 
 ## ⚙️ Configuration
 
-The main configuration file is `/etc/upm.conf`.
+The main configuration file is `/etc/upm/upm.conf`.
 You can edit it with a text editor.
 
-*   **`LONG_PRESS_SEC`**: The time to hold the power button before shutdown.
+*   **`UPM_ENABLE_DEBUG`**: Enable verbose debug logs (`"true"`/`"false"`).
+*   **`UPM_LONG_PRESS_SEC`**: Power button hold time before shutdown (10-30s).
+*   **`UPM_BATT_STATE_DEBOUNCE_SEC`**: Debounce delay for CPU scaling (1-60s).
+*   **`UPM_ENABLE_KERNEL_MON`**: Kernel monitor (`"auto"`/`"true"`/`"false"`).
 
-> Warning: Always run `sudo upm restart` after you edit `/etc/upm.conf`.
+> Warning: Always run `sudo upm restart` after editing `/etc/upm/upm.conf`.
 
 ## 🪝 Hook Scripts
 
 The system uses Hook scripts so you can easily run your own code.
-The default scripts are in the `/etc/upm/hooks/` folder.
+The default scripts are in `/opt/upm/hooks/`.
 
 ### Power Key Hooks
 *   `upm_hook_short_press.sh`: Runs when you press the power button shortly.
@@ -77,6 +93,7 @@ The default scripts are in the `/etc/upm/hooks/` folder.
 ### Performance Hooks
 *   `upm_hook_freq_powersave.sh`: Runs when the system enters power save mode.
 *   `upm_hook_freq_restore.sh`: Runs when the system returns to normal mode.
+*   `upm_hook_voltage_sag.sh`: Runs on `upm_mon.ko` voltage-sag throttle.
 
 ### Battery Level Hooks
 If you create a script with a specific name in the hooks folder, it will run
@@ -118,18 +135,27 @@ If you need to fix problems, you can use these commands:
 安裝腳本會自動安裝需要的套件 (`evtest`, `i2c-tools`, `inotify-tools`,
 `mako-notifier`, `libnotify-bin`)。
 
-*   **快速安裝：**
+*   **快速安裝（純 Bash）：**
     ```bash
     sudo bash install.sh
     ```
-    安裝完成後，系統會自動啟動兩個背景服務：
+    安裝會啟用開機自啟（並詢問是否立即啟動）：
     1.  `upm_power_key_monitor.service`：負責處理電源鍵事件。
     2.  `upm_batt_monitor.service`：負責監控電池與調整 CPU 頻率。
 
-*   **完整移除：**
+*   **選配核心模組（限 CM5 與 4KB 頁大小核心）：**
+    ```bash
+    sudo bash install.sh --with-kernel-mon
+    ```
+    亦可事後獨立執行 `sudo bash install_kernel_mon.sh`。
+    預設 `sudo bash install.sh` 維持 100% 純 Bash。
+
+*   **移除：**
     ```bash
     sudo upm-uninstall
     ```
+    移除服務、程式與 `upm_mon.ko`，預設保留 `/etc/upm/upm.conf` 與
+    `/opt/upm/hooks/`。
 
 ## 💻 CLI 指令操作
 
@@ -139,7 +165,8 @@ If you need to fix problems, you can use these commands:
 *   `upm enable` / `upm disable`：開啟或關閉開機自動啟動。
 *   `upm start` / `upm stop`：立刻啟動或停止背景服務。
 *   `upm restart`：重新啟動服務（更改設定後請執行這個指令）。
-*   `upm status`：顯示服務目前的狀態。
+*   `upm status`：顯示設定、`upm_mon.ko` 與背景服務狀態。
+*   `sudo upm reset_kernel_mon`：重置 `upm_mon` 三態閉環狀態檔。
 
 ### 開發與測試
 *   `upm time <seconds>`：設定長按強制關機的時間（10 到 30 秒）。
@@ -149,20 +176,26 @@ If you need to fix problems, you can use these commands:
     它會傳送桌面通知來顯示它正在做什麼。
 *   `upm test_logic <bl_power> <ext> <batt> <chg>`：測試省電邏輯。
     您可以使用這個指令快速測試規則，不需要等待 5 秒鐘。
+*   `bash tests/run_tests.sh`：執行離線語法、靜態分析與 mock 測試。
+*   `sudo bash tests/manual/test_upm_mon_{load_unload,verify,functional}.sh`：
+    於 CM5 實機手動測試 `upm_mon.ko`（不會由 `run_tests.sh` 自動執行）。
 
 ## ⚙️ 設定檔
 
-主要的設定檔在 `/etc/upm.conf`。
+主要的設定檔在 `/etc/upm/upm.conf`。
 您可以使用文字編輯器來修改它。
 
-*   **`LONG_PRESS_SEC`**：長按電源鍵觸發關機的秒數。
+*   **`UPM_ENABLE_DEBUG`**：開啟詳細除錯日誌（`"true"`/`"false"`）。
+*   **`UPM_LONG_PRESS_SEC`**：長按電源鍵觸發關機的秒數（10–30 秒）。
+*   **`UPM_BATT_STATE_DEBOUNCE_SEC`**：CPU 降頻防抖延遲（1–60 秒）。
+*   **`UPM_ENABLE_KERNEL_MON`**：選配核心監控（`"auto"`/`"true"`/`"false"`）。
 
-> 警告：修改 `/etc/upm.conf` 後，請務必執行 `sudo upm restart`。
+> 警告：修改 `/etc/upm/upm.conf` 後，請務必執行 `sudo upm restart`。
 
 ## 🪝 Hook 腳本
 
 系統使用 Hook 腳本機制，讓您可以輕鬆執行自己的程式碼。
-預設的腳本放在 `/etc/upm/hooks/` 資料夾中。
+預設的腳本放在 `/opt/upm/hooks/` 資料夾中。
 
 ### 電源鍵 Hooks
 *   `upm_hook_short_press.sh`：短按電源鍵時執行。
@@ -173,6 +206,7 @@ If you need to fix problems, you can use these commands:
 ### 效能 Hooks
 *   `upm_hook_freq_powersave.sh`：系統進入省電模式時執行。
 *   `upm_hook_freq_restore.sh`：系統回到正常模式時執行。
+*   `upm_hook_voltage_sag.sh`：`upm_mon.ko` 觸發低壓降頻時執行。
 
 ### 電池電量 Hooks
 如果您在 hooks 資料夾中建立特定名稱的腳本，當電池達到該電量時就會執行它

@@ -14,6 +14,9 @@ divided into two separate background services:
     external screen detection, and CPU frequency changes.
 
 Both services are designed to be lightweight and use zero CPU polling.
+An optional CM5 kernel accelerator (`upm_mon.ko`, Part 4) can be enabled for
+millisecond voltage-sag throttling via controlled 3-state loading; when absent
+or disabled, UPM automatically degrades to 100% pure-userspace operation.
 
 ---
 
@@ -40,6 +43,8 @@ While hardware power-off is disabled, there is no hardware fallback. If the
 kernel panics or the daemon crashes, a physical battery pull is required.
 Therefore, `upm_power_key_cleanup()` must always restore `ORIG_I2C_VAL` in
 its `EXIT` trap (running with `set +e` so cleanup never aborts early).
+The optional `upm_mon.ko` module never grabs `axp221-pek` (`EVIOCGRAB`) and
+never touches register `0x36`, which stays solely under this daemon.
 
 ### 1.2 Logic Flow Chart
 
@@ -94,17 +99,22 @@ To prevent accidental data loss, the power key follows a staged timeline:
 The goal is to save battery when the power is low or the screen is off. It also
 prevents the system from slowing down unexpectedly.
 
-This service uses zero CPU polling. It combines `udevadm` (`power_supply` and
-`drm`) with `inotifywait` (`bl_power`) piped through a FIFO in `/run/upm/`.
+This service uses zero CPU polling. It combines `udevadm --kernel`
+(`power_supply`, `drm`, and optional `upm_mon`) with `inotifywait`
+(`bl_power`) piped through a FIFO in `/run/upm/`.
 
 ### 1. Frequency Adjustment
 
-The system listens for three event sources:
+The system listens for up to four event sources:
 *   **a. Internal screen backlight power (`bl_power`)**: Monitored via
     `inotifywait -m -e modify "$bl_path/bl_power"`.
 *   **b. Charger & external display (HDMI)**: Monitored via `udevadm`
     (`power_supply` and `drm` subsystems).
 *   **c. Battery level changes**: Monitored via `udevadm` (`power_supply`).
+*   **d. Optional kernel voltage-sag events (`upm_mon`)**: Monitored via
+    `udevadm monitor --kernel --subsystem-match=upm_mon` (`KOBJ_CHANGE`,
+    appended when `UPM_ENABLE_KERNEL_MON != "false"`; never `inotifywait`,
+    as Linux sysfs does not support inotify).
 
 #### 1.1 When to enter Power Save
 When these rules are true and stay unchanged for `UPM_BATT_STATE_DEBOUNCE_SEC`
@@ -134,39 +144,41 @@ When any rule is true and stays unchanged for `UPM_BATT_STATE_DEBOUNCE_SEC`
 ### Logic Flow Chart
 
 ```text
- [ udevadm ]                [ inotifywait ]
-(power_supply / drm)           (bl_power)
-       \                        /
-        +---> [ Named Pipe ] <-+
+ [ udevadm --kernel ]       [ inotifywait ]
+(power_supply / drm /          (bl_power)
+ optional upm_mon)                /
+       \                         /
+        +---> [ Named Pipe ] <--+
                      |
                      v
              [ Read Events ]
                      |
-                     v
-   +-----------------+-----------------+
-   |                                   |
-[ 1.1 Power Save ]               [ 1.2 Normal Mode ]
-((bl_power=4 and No Ext)         ((bl_power!=4 or Has Ext)
-         or                               and
-  (Battery <= 30% and             (Battery > 30% or
-   no breakthrough))               breakthrough))
-        and                               or
-  (Not Charging)                   (Charging / Full)
-   |                                   |
-   +-----------------+-----------------+
-                     |
-            [ Did state change? ]
-                     | (Yes)
-          ( Start debounce timer )
-            (Default 5s, 1-60s)
-                     | (Unchanged after timer)
-                     v
-   +-----------------+-----------------+
-   |                                   |
-[ 1.3 Power Save Action ]        [ 1.4 Normal Action ]
-1.3.1 Set 1.5GHz (1500000)       1.4.1 Restore cpuinfo_max_freq
-1.3.2 Run freq_powersave hook          (2.4GHz) + ondemand
-                                 1.4.2 Run freq_restore hook
+      +--------------+--------------+
+      | (upm_mon fast path,         | (battery / drm / bl_power)
+      |  no debounce)               v
+      v                      +------+------+
+[ Read status ]              |             |
+      |              [ 1.1 Power Save ]  [ 1.2 Normal Mode ]
+      v              ((bl_power=4 and    ((bl_power!=4 or
+[ Notify +            No Ext) or          Has Ext) and
+  voltage_sag hook ]  (Batt <= 30% and    (Batt > 30% or
+                       no breakthrough))   breakthrough))
+                      and (Not Charging)  or (Charging/Full)
+                             |             |
+                             +------+------+
+                                    |
+                           [ Did state change? ]
+                                    | (Yes)
+                         ( Start debounce timer )
+                           (Default 5s, 1-60s)
+                                    | (Unchanged after timer)
+                                    v
+                       +------------+------------+
+                       |                         |
+             [ 1.3 Power Save Action ]  [ 1.4 Normal Action ]
+             1.3.1 Set 1.5GHz (1500000) 1.4.1 Restore cpuinfo_max_freq
+             1.3.2 Run freq_powersave         (2.4GHz) + ondemand
+                   hook                 1.4.2 Run freq_restore hook
 ```
 
 ### 1.5 Decoupling and Testability
@@ -174,16 +186,17 @@ To test the rules easily without real hardware, the logic is put into a
 side-effect-free (read-only) function named `upm_decide_target_state`.
 Besides its four input arguments (`bl_power`, `has_ext`, `batt_cap`,
 `is_charging`), it only checks whether `/var/lib/upm/low_battery_breakthrough`
-exists. You can run `upm test_logic` to verify all combinations in
-milliseconds without touching hardware.
+exists and never reads `/sys/class/upm_mon/`. When `upm_mon.ko` applies a
+transient `FREQ_QOS_MAX` ceiling, Linux enforces the lower of `FREQ_QOS_MAX`
+and userspace `scaling_max_freq`. Run `upm test_logic` or
+`bash tests/run_tests.sh` to verify rules and mocks offline.
 
 ### 1.6 System to User Notifications
 Background services run as `root` and cannot directly talk to the desktop.
-To launch desktop notifications or dialogs, `upm_notify_user`,
-`upm_hook_hold_2s.sh`, and `upm_hook_short_press.sh` inject `WAYLAND_DISPLAY`,
-`XDG_RUNTIME_DIR`, and `DBUS_SESSION_BUS_ADDRESS` via `sudo -u`. Before any
-`sudo -u` injection, the fetched UID is strictly validated against active
-`logind` sessions to prevent privilege escalation.
+`upm_notify_user()` resolves the active non-root user via `loginctl` (with
+`who` fallback), rejects UID `0`, verifies `/run/user/$uid/bus`, and injects
+`DBUS_SESSION_BUS_ADDRESS` via `sudo -u`. Desktop hooks (`hold_2s`,
+`short_press`) additionally inject `WAYLAND_DISPLAY` and `XDG_RUNTIME_DIR`.
 
 ### 1.7 fakebin/grep Workaround
 
@@ -225,14 +238,15 @@ prioritize this fake grep over the system grep, but only within the
   resumes (`Charging` or `Full`).
 - **Auto Brightness Adjustment**: Automatically dims internal screen
   brightness to `2` on low battery and bumps it back to `5` when charging.
-- **Battery Level Hooks**: Crossing `50%`, `20%`, `10%`, or `5%` triggers
-  `upm_hook_batt_{below,above}_{50,20,10,5}.sh` via `_run_hook()`.
+- **Battery & Voltage-Sag Hooks**: Crossing `50%`, `20%`, `10%`, or `5%`
+  triggers `upm_hook_batt_{below,above}_{50,20,10,5}.sh`; `upm_mon.ko` alerts
+  trigger `upm_hook_voltage_sag.sh` via `_run_hook()`.
 - **Interruptible Debounce**: The debounce subshell traps `SIGTERM`/`SIGINT`
   to kill `$sleep_pid` immediately and checks `kill -0 "$monitor_pid"` before
   applying CPU changes so an exited monitor never leaves orphaned updates.
 - **Event Listeners**:
-  - `stdbuf -oL udevadm monitor --subsystem-match=power_supply`
-    `--subsystem-match=drm`
+  - `stdbuf -oL udevadm monitor --kernel --subsystem-match=power_supply`
+    `--subsystem-match=drm` (plus `--subsystem-match=upm_mon` if enabled)
   - `inotifywait -m -e modify "$bl_path/bl_power"`
 - **Hardware Sysfs Paths**:
   - `/sys/devices/system/cpu/cpufreq/policy0`
@@ -240,6 +254,7 @@ prioritize this fake grep over the system grep, but only within the
   - `/sys/class/backlight`
   - `/sys/class/graphics/fb0`
   - `/sys/class/drm/card*-HDMI-*/status`
+  - `/sys/class/upm_mon/upm_mon0/` (Optional)
 
 ---
 
@@ -249,8 +264,9 @@ prioritize this fake grep over the system grep, but only within the
 - `/usr/local/bin/upm`: Main CLI and dual-daemon script (`src/upm-cli.sh`).
 - `/usr/local/bin/upm-uninstall`: Generated uninstaller script.
 - `/opt/upm/upm.version`: Installed semantic version (`VERSION`).
+- `/opt/upm/upm-mon.version`: Installed optional `upm_mon.ko` version.
 - `/opt/upm/hooks/upm_hook_*.sh`: Lifecycle hooks (`short_press`, `hold_2s`,
-  `hold_5s`, `hold_10s`, `freq_powersave`, `freq_restore`,
+  `hold_5s`, `hold_10s`, `freq_powersave`, `freq_restore`, `voltage_sag`,
   `batt_{above,below}_{50,20,10,5}`). Upgrades display a `diff` preview and
   prompt before overwriting user-modified hooks.
 - `/etc/upm/upm.conf`: User configuration (`conf/upm.conf`). Upgrades preserve
@@ -258,22 +274,84 @@ prioritize this fake grep over the system grep, but only within the
 - `/run/upm/`: Runtime lock files (`upm_power_key.lock`, `upm_battery.lock`)
   and event FIFOs (`*.fifo`).
 - `/var/lib/upm/`: Persistent state flags (`power_manual_override`,
-  `bright_manual_override`, `low_battery_breakthrough`).
+  `bright_manual_override`, `low_battery_breakthrough`, `kernel_mon.state`).
 - `/var/log/upm.log`: Runtime log file.
 - `/etc/systemd/system/upm_{power_key,batt}_monitor.service`: Systemd units.
 - `/etc/polkit-1/rules.d/99-upm-pishutdown.rules`: Polkit rule allowing the
   desktop user to run power-off and reboot without a password.
 - `~/.local/fakebin/grep`: `pishutdown` HID workaround (`src/fakebin/grep`).
+- `/lib/modules/<kver>/extra/upm_mon.ko`: Optional locally built kernel module
+  (loaded by `upm_batt_monitor.service`, never via `/etc/modules-load.d/`).
 
-### 3.2 Systemd Crash-Loop Protection
+### 3.2 Systemd Crash-Loop Protection & Ordering
 Both `upm_power_key_monitor.service` and `upm_batt_monitor.service` define:
 - `StartLimitIntervalSec=300` and `StartLimitBurst=5`
 - `Restart=always` and `RestartSec=5`
+`upm_batt_monitor.service` also sets `After=network.target ssh.service` so
+controlled `upm_mon.ko` loading occurs only after network and SSH are ready.
 
-### 3.3 Complete Uninstallation Parity (`upm-uninstall`)
-`generate_uninstaller()` in `install.sh` maintains strict 1:1 removal parity.
-Every file and directory deployed by `install.sh` or created at runtime is
-stopped, disabled, and removed by `/usr/local/bin/upm-uninstall`.
+### 3.3 Clean Uninstallation (`upm-uninstall`)
+`generate_uninstaller()` in `install.sh` stops and disables services, unloads
+and removes `/lib/modules/*/extra/upm_mon.ko*` (`depmod -a`), and removes all
+binaries, version files, state (`/var/lib/upm`), logs, systemd units, and
+Polkit rules. User configuration (`/etc/upm/upm.conf`) and hooks
+(`/opt/upm/hooks/`) are preserved by default.
+
+---
+
+## Part 4: Optional Kernel Accelerator (`upm_mon.ko`)
+
+### 4.1 Transient Voltage-Sag Root Cause & SoC Limit
+Under heavy 4G/CPU load spikes on CM5, 18650 battery internal resistance can
+cause millisecond-level voltage sag that trips DA9091 CPU halt before userspace
+Bash polling could react. `upm_mon.ko` reacts inside a kernel Threaded IRQ to
+apply a temporary CPU frequency cap. Note that `upm_mon.ko` does not improve
+battery percentage accuracy: Linux `axp20x_battery` reads AXP228 `0xB9` at 1%
+integer resolution, bounded by cell impedance and calibration.
+
+### 4.2 Kernel vs Userspace Boundary & Stack Isolation
+- **Kernel (`kernel/upm_mon/`)**: Sub-millisecond AXP228 `LOW_PWR_LVL1` IRQ
+  handling, temporary `FREQ_QOS_MAX` throttling with one-shot `delayed_work`
+  recovery, and `kobject_uevent_env(KOBJ_CHANGE)` event emission.
+- **Userspace (`src/upm-cli.sh`)**: Policy state machine, debounce, hooks,
+  desktop notifications, power-key `0x36` management, and controlled loading.
+- **Stack Isolation**: `src/`, `tests/`, and default `install.sh` remain 100%
+  Pure Native Bash with zero compiler dependencies; removing `kernel/upm_mon/`
+  leaves core UPM fully functional.
+
+### 4.3 Sysfs ABI (`/sys/class/upm_mon/upm_mon0/`) & Register Safety
+- `api_version` (`0444`): Major.minor version (`1.0`); UPM verifies major `1`.
+- `enable` (`0644`): Safe-Start defaults to `0`; UPM writes `1` after checks.
+- `throttle_freq_khz` (`0644`): Transient CPU frequency ceiling (kHz).
+- `hold_ms` (`0644`): Auto-recovery hold window (ms).
+- `low_pwr_level_pct` (`0644`): AXP228 `0xE6` Bits `[7:4]` (`5-20%`), restored
+  on module unload. Registers `0x31` (VOFF) and `0x36` (PEK) are never touched.
+- `status` (`0444`): Single-line `state=... alerts=... last_ts_ms=...`
+  `last_reason=... seq=...` summary for fast Bash parsing.
+- `inject_test` (`0200`): Software self-test trigger (no PMIC writes).
+
+### 4.4 Three-Layer Anti-Hang Defense
+1. **Code Layer**: Public `<linux/mfd/axp20x.h>` access, CM5 DT model check,
+   Safe-Start `enable=0`, PM suspend/resume notifier, strict reverse teardown
+   in `module_exit()`, and strict prohibition of `rmmod -f`.
+2. **Controlled Loading & Circuit Breaker**: Never uses `/etc/modules-load.d/`.
+   `upm_batt_monitor.service` (`After=network.target ssh.service`) enforces a
+   3-state `/var/lib/upm/kernel_mon.state` (`clean_ok` / `loading` / `running`)
+   around `modprobe -b upm_mon`; any unclean exit latches refusal until manual
+   `sudo upm reset_kernel_mon`. Appending `modprobe.blacklist=upm_mon` to
+   `/boot/firmware/cmdline.txt` is documented strictly as an emergency-only
+   offline recovery escape hatch and must never be edited in routine tests.
+3. **Optional Host Diagnostics**: For kernel development, users may optionally
+   enable `RuntimeWatchdogSec=14s`, `panic=10`, or `dtoverlay=ramoops`.
+
+### 4.5 Testing Strategy
+- **Offline CI Suite**: `bash tests/run_tests.sh` verifies syntax, ShellCheck,
+  80-char limits, no `+x` repo permissions (including `kernel/`), and mock
+  cases (`tests/cases/test_kernel_mon.sh` TC1–TC6).
+- **CM5 On-Device Manual Tests**: `tests/manual/test_upm_mon_{load_unload,`
+  `verify,functional}.sh` (`MT1`–`MT3`, stored `0644`, never auto-executed by
+  `run_tests.sh`) verify real load/unload cycles, I2C registers, throttling,
+  auto-recovery, and `udevadm` events.
 
 ---
 
@@ -290,6 +368,8 @@ stopped, disabled, and removed by `/usr/local/bin/upm-uninstall`.
     與 CPU 頻率調整。
 
 兩個服務都很輕量，並且不使用 CPU 輪詢 (Zero Polling)。
+CM5 可選配核心加速器（`upm_mon.ko`，見第四部分）處理毫秒級壓降，透過三態閉環
+受控載入；未安裝或停用時自動降級為 100% 純 userspace 運作。
 
 ---
 
@@ -315,6 +395,8 @@ FIFO 傳遞事件；待機時完全休眠，耗用 0% CPU。
 關閉硬體斷電期間系統沒有硬體斷電後備；若發生 kernel panic 或 daemon 崩潰，
 須拔除電池才能強制斷電。因此 `upm_power_key_cleanup()` 必須在 `EXIT` trap
 （啟用 `set +e`）中還原 `ORIG_I2C_VAL`，確保清理流程不中斷。
+選配模組 `upm_mon.ko` 不會接管 `axp221-pek`（`EVIOCGRAB`），也絕不觸碰暫存器
+`0x36`，該暫存器始終由本服務單一管理。
 
 ### 1.2 邏輯流程圖
 
@@ -363,17 +445,22 @@ FIFO 傳遞事件；待機時完全休眠，耗用 0% CPU。
 ## 第二部分：電池與省電監控服務
 
 這個服務的目標是在電量低或螢幕關閉時節省電力，並且防止系統在運作時突然變慢。
-它同樣不使用 CPU 輪詢，而是結合 `udevadm`（`power_supply` 與 `drm`）與
-`inotifywait`（`bl_power`），透過 `/run/upm/` 的 FIFO 接收事件。
+它同樣不使用 CPU 輪詢，而是結合 `udevadm --kernel`（`power_supply`、`drm` 與
+選配 `upm_mon`）與 `inotifywait`（`bl_power`），透過 `/run/upm/` 的 FIFO 接收
+事件。
 
 ### 1. 調整頻率
 
-系統監控三個事件來源：
+系統最多監控四個事件來源：
 *   **a. 內建螢幕背光電源（`bl_power`）**：透過
     `inotifywait -m -e modify "$bl_path/bl_power"` 監聽。
 *   **b. 充電線插拔與外接螢幕（HDMI）**：透過 `udevadm` 監聽
     `power_supply` 與 `drm` 子系統。
 *   **c. 電池電量改變**：透過 `udevadm` 監聽 `power_supply`。
+*   **d. 選配核心壓降告警（`upm_mon`）**：當
+    `UPM_ENABLE_KERNEL_MON != "false"` 時，透過
+    `udevadm monitor --kernel --subsystem-match=upm_mon` 接收 `KOBJ_CHANGE`
+    （絕不用 `inotifywait`，因 Linux sysfs 不支援 inotify）。
 
 #### 1.1 何時進入省電模式
 當以下規則成立，且**維持 `UPM_BATT_STATE_DEBOUNCE_SEC`（預設 `5s`，
@@ -403,54 +490,58 @@ FIFO 傳遞事件；待機時完全休眠，耗用 0% CPU。
 ### 邏輯流程圖
 
 ```text
- [ udevadm ]                [ inotifywait ]
-(電量/充電/HDMI)              (bl_power)
-       \                        /
-        +---> [ Named Pipe ] <-+
+ [ udevadm --kernel ]       [ inotifywait ]
+(電量/充電/HDMI/               (bl_power)
+ 選配 upm_mon)                    /
+       \                         /
+        +---> [ Named Pipe ] <--+
                      |
                      v
-             [ 讀取事件 ]
+              [ 讀取事件 ]
                      |
-                     v
-   +-----------------+-----------------+
-   |                                   |
-[ 1.1 省電模式 ]                 [ 1.2 正常模式 ]
-((bl_power=4 且 無外接)          ((bl_power!=4 或 有外接)
-         或                               且
-  (電量 <= 30% 且                  (電量 > 30% 或
-   無 breakthrough))                有 breakthrough))
-         且                               或
-     (無充電)                      (Charging / Full)
-   |                                   |
-   +-----------------+-----------------+
-                     |
-             [ 狀態有改變嗎? ]
-                     | (有)
-             ( 啟動防抖計時 )
-            (預設 5s，1-60s)
-                     | (計時內無改變)
-                     v
-   +-----------------+-----------------+
-   |                                   |
-[ 1.3 省電動作 ]                 [ 1.4 正常動作 ]
-1.3.1 設為 1.5GHz (1500000)      1.4.1 恢復 cpuinfo_max_freq
-1.3.2 執行 freq_powersave hook         (2.4GHz) + ondemand
-                                 1.4.2 執行 freq_restore hook
+      +--------------+--------------+
+      | (upm_mon 快速通道，         | (電量 / HDMI / bl_power)
+      |  無防抖)                    v
+      v                      +------+------+
+[ 讀取 status ]              |             |
+      |              [ 1.1 省電模式 ]  [ 1.2 正常模式 ]
+      v              ((bl_power=4 且   ((bl_power!=4 或
+[ 通知 +              無外接) 或        有外接) 且
+  voltage_sag hook ]  (電量<=30% 且     (電量>30% 或
+                       無breakthrough))  有breakthrough))
+                      且 (無充電)       或 (Charging/Full)
+                             |             |
+                             +------+------+
+                                    |
+                            [ 狀態有改變嗎? ]
+                                    | (有)
+                            ( 啟動防抖計時 )
+                           (預設 5s，1-60s)
+                                    | (計時內無改變)
+                                    v
+                       +------------+------------+
+                       |                         |
+              [ 1.3 省電動作 ]          [ 1.4 正常動作 ]
+              1.3.1 設 1.5GHz (1500000) 1.4.1 恢復 cpuinfo_max_freq
+              1.3.2 執行 freq_powersave       (2.4GHz) + ondemand
+                    hook                1.4.2 執行 freq_restore hook
 ```
 
 ### 1.5 程式解耦與測試
 為了解決硬體測試的困難，判斷邏輯被獨立成無副作用的唯讀函式
 `upm_decide_target_state`。除 4 個參數（`bl_power`、`has_ext`、
-`batt_cap`、`is_charging`）外，它僅讀取
-`/var/lib/upm/low_battery_breakthrough` 是否存在。你可以透過
-`upm test_logic` 在毫秒內驗證所有組合。
+`batt_cap`、`is_charging`）外，它僅檢查
+`/var/lib/upm/low_battery_breakthrough`，絕不讀取 `/sys/class/upm_mon/`。
+當 `upm_mon.ko` 施加暫態 `FREQ_QOS_MAX` 上限時，核心自動與 userspace
+`scaling_max_freq` 取較低值。可透過 `upm test_logic` 或
+`bash tests/run_tests.sh` 進行離線驗證。
 
 ### 1.6 系統與使用者的桌面通知
-背景服務以 `root` 執行，無法直接存取使用者桌面。`upm_notify_user`、
-`upm_hook_hold_2s.sh` 與 `upm_hook_short_press.sh` 會透過 `sudo -u` 注入
-`WAYLAND_DISPLAY`、`XDG_RUNTIME_DIR` 與 `DBUS_SESSION_BUS_ADDRESS`。
-執行 `sudo -u` 注入前，必先向作用中的 `logind` session 嚴格驗證取得的
-UID，以防止提權風險。
+背景服務以 `root` 執行，無法直接存取使用者桌面。`upm_notify_user()` 先透過
+`loginctl`（備援 `who`）找出作用中的非 root 使用者、拒絕 UID `0`、檢查
+`/run/user/$uid/bus` 存在後，才以 `sudo -u` 注入 `DBUS_SESSION_BUS_ADDRESS`；
+桌面 hooks（`hold_2s`、`short_press`）另注入 `WAYLAND_DISPLAY` 與
+`XDG_RUNTIME_DIR`。
 
 ### 1.7 fakebin/grep 繞過機制
 
@@ -486,14 +577,15 @@ exit 0，其餘情況則委託給系統 `/bin/grep`。
   恢復充電（`Charging` 或 `Full`）時自動清除。
 - **自動調整亮度**：低電量時自動將內建螢幕亮度降至 `2`，充電時回復至
   `5`。
-- **電量門檻 Hooks**：跨越 `50%`、`20%`、`10%`、`5%` 時透過
-  `_run_hook()` 觸發 `upm_hook_batt_{below,above}_{50,20,10,5}.sh`。
+- **電量與壓降 Hooks**：跨越 `50%`、`20%`、`10%`、`5%` 時觸發
+  `upm_hook_batt_{below,above}_{50,20,10,5}.sh`；收到 `upm_mon.ko` 告警時透過
+  `_run_hook()` 觸發 `upm_hook_voltage_sag.sh`。
 - **可中斷防抖**：防抖子行程攔截 `SIGTERM`/`SIGINT` 立即終止
   `$sleep_pid`，並於套用 CPU 設定前以 `kill -0 "$monitor_pid"` 確認監控
   行程仍存活，防止孤兒更新。
 - **事件監聽命令**：
-  - `stdbuf -oL udevadm monitor --subsystem-match=power_supply`
-    `--subsystem-match=drm`
+  - `stdbuf -oL udevadm monitor --kernel --subsystem-match=power_supply`
+    `--subsystem-match=drm`（啟用核心監控時加上 `--subsystem-match=upm_mon`）
   - `inotifywait -m -e modify "$bl_path/bl_power"`
 - **硬體 Sysfs 路徑**：
   - `/sys/devices/system/cpu/cpufreq/policy0`
@@ -501,25 +593,27 @@ exit 0，其餘情況則委託給系統 `/bin/grep`。
   - `/sys/class/backlight`
   - `/sys/class/graphics/fb0`
   - `/sys/class/drm/card*-HDMI-*/status`
+  - `/sys/class/upm_mon/upm_mon0/`（選配）
 
 ---
 
-## 第三部分：FHS 部署路徑、Systemd 保護與完整移除對齊
+## 第三部分：FHS 部署路徑、Systemd 保護與清理移除
 
 ### 3.1 FHS 部署路徑與升級保留原則
 - `/usr/local/bin/upm`：主 CLI 與雙背景服務腳本（`src/upm-cli.sh`）。
 - `/usr/local/bin/upm-uninstall`：安裝程式生成的移除腳本。
 - `/opt/upm/upm.version`：已安裝的語意化版本檔（`VERSION`）。
+- `/opt/upm/upm-mon.version`：已安裝的選配 `upm_mon.ko` 版本檔。
 - `/opt/upm/hooks/upm_hook_*.sh`：生命週期 hooks（`short_press`、
   `hold_2s`、`hold_5s`、`hold_10s`、`freq_powersave`、`freq_restore`、
-  `batt_{above,below}_{50,20,10,5}`）。升級時若偵測到使用者修改，會先顯示
-  `diff` 並詢問確認後才覆寫。
+  `voltage_sag`、`batt_{above,below}_{50,20,10,5}`）。升級時若偵測到使用者
+  修改，會先顯示 `diff` 並詢問確認後才覆寫。
 - `/etc/upm/upm.conf`：使用者設定檔（`conf/upm.conf`）。升級時保留既
   有設定，並將新版預設值另存為 `/etc/upm/upm.conf.new`。
 - `/run/upm/`：執行期鎖定檔（`upm_power_key.lock`、`upm_battery.lock`）
   與事件 FIFO（`*.fifo`）。
 - `/var/lib/upm/`：持久化狀態旗標（`power_manual_override`、
-  `bright_manual_override`、`low_battery_breakthrough`）。
+  `bright_manual_override`、`low_battery_breakthrough`、`kernel_mon.state`）。
 - `/var/log/upm.log`：執行期日誌檔。
 - `/etc/systemd/system/upm_{power_key,batt}_monitor.service`：Systemd
   服務設定檔。
@@ -527,13 +621,71 @@ exit 0，其餘情況則委託給系統 `/bin/grep`。
   執行關機與重開機的 Polkit 規則。
 - `~/.local/fakebin/grep`：`pishutdown` HID 偵測繞過腳本
   （`src/fakebin/grep`）。
+- `/lib/modules/<kver>/extra/upm_mon.ko`：選配本機編譯核心模組（由
+  `upm_batt_monitor.service` 受控載入，嚴禁使用 `/etc/modules-load.d/`）。
 
-### 3.2 Systemd 崩潰迴圈保護
+### 3.2 Systemd 崩潰迴圈保護與啟動順序
 `upm_power_key_monitor.service` 與 `upm_batt_monitor.service` 皆設定：
 - `StartLimitIntervalSec=300` 與 `StartLimitBurst=5`
 - `Restart=always` 與 `RestartSec=5`
+`upm_batt_monitor.service` 另設定 `After=network.target ssh.service`，確保網路
+與 SSH 就緒後才受控載入 `upm_mon.ko`。
 
-### 3.3 完整移除對齊（`upm-uninstall`）
-`install.sh` 中的 `generate_uninstaller()` 維持嚴格 1:1 移除對齊原則：
-凡是 `install.sh` 部署或 UPM 執行期建立的檔案與目錄，皆會由
-`/usr/local/bin/upm-uninstall` 停止服務、停用並完整移除。
+### 3.3 乾淨移除（`upm-uninstall`）
+`install.sh` 中的 `generate_uninstaller()` 會停止並停用服務、卸載並移除
+`/lib/modules/*/extra/upm_mon.ko*`（`depmod -a`），並清除程式本體、版本檔、
+執行期狀態（`/var/lib/upm`）、日誌、systemd 單位與 Polkit 規則；使用者設定檔
+（`/etc/upm/upm.conf`）與 hooks（`/opt/upm/hooks/`）預設予以保留。
+
+---
+
+## 第四部分：選配核心加速器（`upm_mon.ko`）
+
+### 4.1 瞬態壓降根因與電量精度物理極限
+CM5 搭配高瞬態負載（如 4G 模組）時，18650 電池內阻可能引發毫秒級壓降，在
+userspace Bash 來不及反應前即觸發 DA9091 CPU Halt。`upm_mon.ko` 於核心
+Threaded IRQ 內即時施加暫態降頻以維持供電穩定。此模組不提升電量百分比精度：
+Linux `axp20x_battery` 讀取 AXP228 `0xB9` 僅有 1% 整數解析度，誤差受限於電池
+內阻與校準。
+
+### 4.2 Kernel 與 Userspace 職責邊界及堆疊隔離
+- **Kernel（`kernel/upm_mon/`）**：亞毫秒級 AXP228 `LOW_PWR_LVL1` IRQ 處
+  理、暫態 `FREQ_QOS_MAX` 降頻與單次 `delayed_work` 自動恢復，以及
+  `kobject_uevent_env(KOBJ_CHANGE)` 事件推送。
+- **Userspace（`src/upm-cli.sh`）**：策略決策機、防抖、hooks、桌面通知、電
+  源鍵 `0x36` 單一管理與三態閉環受控載入。
+- **堆疊隔離**：`src/`、`tests/` 與預設 `install.sh` 永遠維持 100% 純 Bash
+  與零編譯器相依；移除 `kernel/upm_mon/` 後 UPM 主體仍 100% 正常運作。
+
+### 4.3 Sysfs 介面契約（`/sys/class/upm_mon/upm_mon0/`）與暫存器安全
+- `api_version`（`0444`）：主.次版號（`1.0`），UPM 啟動時檢查主版號 `1`。
+- `enable`（`0644`）：Safe-Start 預設 `0`，由 UPM 檢查通過後寫入 `1`。
+- `throttle_freq_khz`（`0644`）：緊急降頻上限（kHz）。
+- `hold_ms`（`0644`）：降頻維持與自動恢復延遲（ms）。
+- `low_pwr_level_pct`（`0644`）：AXP228 `0xE6` Bits `[7:4]`（`5–20%`），卸
+  載時自動還原初值；嚴禁觸碰 `0x31`（VOFF）與 `0x36`（PEK）。
+- `status`（`0444`）：單行 `state=... alerts=... last_ts_ms=...`
+  `last_reason=... seq=...`，供 Bash 單次讀取解析。
+- `inject_test`（`0200`）：純軟體自測觸發器（不寫入任何 PMIC 暫存器）。
+
+### 4.4 三層防掛機機制
+1. **程式碼層**：使用公開 `<linux/mfd/axp20x.h>`、CM5 DT 機型檢查、
+   Safe-Start `enable=0`、PM 休眠喚醒 notifier、`module_exit()` 嚴格逆序清
+   理還原，並嚴禁使用 `rmmod -f`。
+2. **受控載入與熔斷器**：絕不使用 `/etc/modules-load.d/`。改由
+   `upm_batt_monitor.service`（`After=network.target ssh.service`）搭配
+   `/var/lib/upm/kernel_mon.state`（`clean_ok` / `loading` / `running`）包裹
+   `modprobe -b upm_mon`；任何異常中斷皆鎖死拒載並降級純 userspace，待人工執
+   行 `sudo upm reset_kernel_mon` 恢復。於 `/boot/firmware/cmdline.txt` 行尾
+   加 `modprobe.blacklist=upm_mon` 僅限已故障之緊急離線救機使用，嚴禁於日常測
+   試修改。
+3. **選配主機除錯**：開發期可自行啟用 `RuntimeWatchdogSec=14s`、`panic=10`
+   或 `dtoverlay=ramoops`。
+
+### 4.5 測試策略
+- **離線 CI 測試**：`bash tests/run_tests.sh` 驗證語法、ShellCheck、80 字元
+  上限、repo 無 `+x` 權限（含 `kernel/`）與離線 mock 案例
+  （`tests/cases/test_kernel_mon.sh` TC1–TC6）。
+- **CM5 實機手動測試**：`tests/manual/test_upm_mon_{load_unload,verify,`
+  `functional}.sh`（`MT1`–`MT3`，權限 `0644`，不自動由 `run_tests.sh` 執行）
+  驗證實機載卸循環、I2C 暫存器、降頻恢復與 `udevadm` 事件。
