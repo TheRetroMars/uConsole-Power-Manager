@@ -238,6 +238,22 @@ test_tc5_closed_loop_state_machine() {
   assert_eq "true" "${KMON_STATE_MARKED_RUNNING:-}" "TC5 marked running"
   assert_eq "true" "${UPM_MON_ACTIVE:-}" "TC5 Case B active"
 
+  # Case B blocked: modprobe -b exits 0 without sysfs or exits non-zero.
+  local mrc
+  for mrc in 0 1; do
+    reset_kmon
+    printf 'clean_ok\n' > "$KMON_STATE"
+    export UPM_MOCK_MODPROBE_RC="$mrc"
+    export UPM_MOCK_MODPROBE_CREATE_SYSFS="false"
+    UPM_MON_ACTIVE="true"
+    run_probe false
+    assert_contains "$PROBE_OUT" "[ERROR]" "TC5 blocked (rc=$mrc) ERROR"
+    assert_eq "loading" "$(cat "$KMON_STATE")" "TC5 blocked (rc=$mrc) state"
+    assert_eq "false" "${UPM_MON_ACTIVE:-}" "TC5 blocked (rc=$mrc) inactive"
+    assert_eq "false" "${KMON_STATE_MARKED_RUNNING:-}" \
+      "TC5 blocked (rc=$mrc) unmarked"
+  done
+
   # Refusal on loading, running, or missing state file.
   local bad_st
   for bad_st in loading running missing; do

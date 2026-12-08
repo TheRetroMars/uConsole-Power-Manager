@@ -25,6 +25,11 @@ length_files=("${shell_files[@]}")
 if [ -f "$REPO_ROOT/conf/upm.conf" ]; then
   length_files+=("$REPO_ROOT/conf/upm.conf")
 fi
+for doc in "$REPO_ROOT/README.md" "$REPO_ROOT/DESIGN.md"; do
+  if [ -f "$doc" ]; then
+    length_files+=("$doc")
+  fi
+done
 
 overall_rc=0
 

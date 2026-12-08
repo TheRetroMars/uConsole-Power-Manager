@@ -19,7 +19,7 @@ fixes the power button long-press freeze issue.
 ## 🛠️ Installation and Removal
 
 **System Requirements:** Debian/Ubuntu with root access.
-The install script will automatically install required packages (`evtest`,
+The install script prompts (`[Y/n]`) to install missing packages (`evtest`,
 `i2c-tools`, `inotify-tools`, `mako-notifier`, `libnotify-bin`).
 
 *   **Quick Install (Pure Bash):**
@@ -54,6 +54,9 @@ You can use the `upm` command in your terminal to control the system.
 *   `upm restart`: Restart the services (run this after changing settings).
 *   `upm status`: Show current configuration, `upm_mon.ko`, and services.
 *   `sudo upm reset_kernel_mon`: Reset `upm_mon` closed-loop state.
+*   `sudo upm power [powersave|balance]`: Set CPU power mode manually.
+*   `sudo upm bright [1-9|up|down]`: Adjust screen brightness manually.
+*   `upm version`: Print installed UPM version.
 
 ### Development and Testing
 *   `upm time <seconds>`: Set the long-press shutdown time (10 to 30 seconds).
@@ -96,8 +99,8 @@ The default scripts are in `/opt/upm/hooks/`.
 *   `upm_hook_voltage_sag.sh`: Runs on `upm_mon.ko` voltage-sag throttle.
 
 ### Battery Level Hooks
-If you create a script with a specific name in the hooks folder, it will run
-when the battery reaches that level (supports 50%, 20%, 10%, 5%):
+Default templates are pre-installed in `/opt/upm/hooks/` and run when the
+battery crosses each level (supports 50%, 20%, 10%, 5%):
 *   `upm_hook_batt_below_20.sh`: Runs once when battery drops below 20%.
 *   `upm_hook_batt_above_50.sh`: Runs once when battery goes above 50%.
 
@@ -132,8 +135,8 @@ If you need to fix problems, you can use these commands:
 ## 🛠️ 安裝與移除
 
 **系統需求：** Debian/Ubuntu，需要 root 權限。
-安裝腳本會自動安裝需要的套件 (`evtest`, `i2c-tools`, `inotify-tools`,
-`mako-notifier`, `libnotify-bin`)。
+安裝腳本缺件時會提示（`[Y/n]`）安裝需要的套件 (`evtest`, `i2c-tools`,
+`inotify-tools`, `mako-notifier`, `libnotify-bin`)。
 
 *   **快速安裝（純 Bash）：**
     ```bash
@@ -167,6 +170,9 @@ If you need to fix problems, you can use these commands:
 *   `upm restart`：重新啟動服務（更改設定後請執行這個指令）。
 *   `upm status`：顯示設定、`upm_mon.ko` 與背景服務狀態。
 *   `sudo upm reset_kernel_mon`：重置 `upm_mon` 三態閉環狀態檔。
+*   `sudo upm power [powersave|balance]`：手動切換 CPU 效能模式。
+*   `sudo upm bright [1-9|up|down]`：手動調整螢幕亮度。
+*   `upm version`：顯示目前已安裝的 UPM 版本。
 
 ### 開發與測試
 *   `upm time <seconds>`：設定長按強制關機的時間（10 到 30 秒）。
@@ -209,7 +215,7 @@ If you need to fix problems, you can use these commands:
 *   `upm_hook_voltage_sag.sh`：`upm_mon.ko` 觸發低壓降頻時執行。
 
 ### 電池電量 Hooks
-如果您在 hooks 資料夾中建立特定名稱的腳本，當電池達到該電量時就會執行它
+安裝時已在 `/opt/upm/hooks/` 預先部署預設範本，電池跨過各門檻時會執行
 （支援 50%, 20%, 10%, 5%）：
 *   `upm_hook_batt_below_20.sh`：電池電量低於 20% 時執行一次。
 *   `upm_hook_batt_above_50.sh`：電池電量高於 50% 時執行一次。

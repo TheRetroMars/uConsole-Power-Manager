@@ -256,6 +256,7 @@ systemctl daemon-reload || true
 echo "Removing files..."
 rm -f /etc/upm/upm.conf.new
 rm -f /opt/upm/upm.version /opt/upm/upm-mon.version
+rmdir /etc/upm /opt/upm 2>/dev/null || true
 echo "Preserved /etc/upm/upm.conf and /opt/upm/hooks (if present)."
 rm -rf /var/lib/upm
 rm -rf /run/upm
