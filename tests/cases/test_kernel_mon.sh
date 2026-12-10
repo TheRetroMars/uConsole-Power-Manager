@@ -309,8 +309,11 @@ test_tc6_cleanup_and_dry_run_guards() {
     reset_kmon
     printf 'running\n' > "$KMON_STATE"
     (
+      # shellcheck disable=SC2034
       BATT_UDEV_PID=""
+      # shellcheck disable=SC2034
       BATT_INOTIFY_PID=""
+      # shellcheck disable=SC2034
       BATT_FIFO_PATH=""
       # shellcheck disable=SC2034
       BATT_CLEAN_EXIT="$ce"

@@ -211,8 +211,17 @@ install_files() {
     chmod +x "$dest"
   done
 
-  cp src/upm-cli.sh /usr/local/bin/upm
-  chmod +x /usr/local/bin/upm
+  mkdir -p /opt/upm/lib
+  rm -f /opt/upm/lib/*.sh
+  local lib_file
+  for lib_file in "${SCRIPT_DIR}"/src/lib/*.sh; do
+    install -o root -g root -m 0644 "$lib_file" \
+      "/opt/upm/lib/$(basename "$lib_file")"
+  done
+  chown root:root /opt/upm /opt/upm/lib
+  chmod 0755 /opt/upm /opt/upm/lib
+  install -o root -g root -m 0755 \
+    "${SCRIPT_DIR}/src/upm-cli.sh" /usr/local/bin/upm
 
   if [ -n "${SUDO_USER:-}" ]; then
     local user_home
@@ -256,6 +265,7 @@ systemctl daemon-reload || true
 echo "Removing files..."
 rm -f /etc/upm/upm.conf.new
 rm -f /opt/upm/upm.version /opt/upm/upm-mon.version
+rm -rf /opt/upm/lib
 rmdir /etc/upm /opt/upm 2>/dev/null || true
 echo "Preserved /etc/upm/upm.conf and /opt/upm/hooks (if present)."
 rm -rf /var/lib/upm

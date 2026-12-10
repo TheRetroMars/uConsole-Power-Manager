@@ -177,6 +177,7 @@ EOF
   export PATH
   export UPM_MOCK_LOG="$SANDBOX/mock.log"
   export UPM_CONF_FILE="$SANDBOX/etc/upm/upm.conf"
+  export UPM_PROFILES_FILE="$SANDBOX/etc/upm/profiles.conf"
   export UPM_VERSION_FILE="$SANDBOX/opt/upm/upm.version"
   export UPM_RUN_DIR="$SANDBOX/run/upm"
   export UPM_SYS_DIR="$SANDBOX/sys"

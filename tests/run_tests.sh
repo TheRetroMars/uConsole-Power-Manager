@@ -10,6 +10,8 @@ for f in \
   "$REPO_ROOT/install_usm.sh" \
   "$REPO_ROOT/install_kernel_mon.sh" \
   "$REPO_ROOT"/src/*.sh \
+  "$REPO_ROOT"/src/lib/*.sh \
+  "$REPO_ROOT"/src/i18n/*.sh \
   "$REPO_ROOT"/src/hooks/*.sh \
   "$REPO_ROOT"/tests/*.sh \
   "$REPO_ROOT"/tests/lib/*.sh \
@@ -24,6 +26,9 @@ done
 length_files=("${shell_files[@]}")
 if [ -f "$REPO_ROOT/conf/upm.conf" ]; then
   length_files+=("$REPO_ROOT/conf/upm.conf")
+fi
+if [ -f "$REPO_ROOT/conf/profiles.conf" ]; then
+  length_files+=("$REPO_ROOT/conf/profiles.conf")
 fi
 for doc in "$REPO_ROOT/README.md" "$REPO_ROOT/DESIGN.md"; do
   if [ -f "$doc" ]; then
