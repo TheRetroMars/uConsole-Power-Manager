@@ -13,6 +13,7 @@ assert_eq() {
   local msg="${3:-assert_eq}"
   if [ "$expected" = "$actual" ]; then
     PASS_COUNT=$((PASS_COUNT + 1))
+    printf '  PASS: %s\n' "$msg"
   else
     FAIL_COUNT=$((FAIL_COUNT + 1))
     printf 'FAIL: %s (expected=%q, actual=%q)\n' \
@@ -26,6 +27,7 @@ assert_ne() {
   local msg="${3:-assert_ne}"
   if [ "$unexpected" != "$actual" ]; then
     PASS_COUNT=$((PASS_COUNT + 1))
+    printf '  PASS: %s\n' "$msg"
   else
     FAIL_COUNT=$((FAIL_COUNT + 1))
     printf 'FAIL: %s (unexpected=%q, actual=%q)\n' \
@@ -39,6 +41,7 @@ assert_contains() {
   local msg="${3:-assert_contains}"
   if [[ "$haystack" == *"$needle"* ]]; then
     PASS_COUNT=$((PASS_COUNT + 1))
+    printf '  PASS: %s\n' "$msg"
   else
     FAIL_COUNT=$((FAIL_COUNT + 1))
     printf 'FAIL: %s (missing %q)\n' "$msg" "$needle" >&2
@@ -51,6 +54,7 @@ assert_not_contains() {
   local msg="${3:-assert_not_contains}"
   if [[ "$haystack" != *"$needle"* ]]; then
     PASS_COUNT=$((PASS_COUNT + 1))
+    printf '  PASS: %s\n' "$msg"
   else
     FAIL_COUNT=$((FAIL_COUNT + 1))
     printf 'FAIL: %s (found unexpected %q)\n' "$msg" "$needle" >&2
@@ -62,6 +66,7 @@ assert_file_exists() {
   local msg="${2:-assert_file_exists}"
   if [ -e "$path" ]; then
     PASS_COUNT=$((PASS_COUNT + 1))
+    printf '  PASS: %s\n' "$msg"
   else
     FAIL_COUNT=$((FAIL_COUNT + 1))
     printf 'FAIL: %s (missing file %s)\n' "$msg" "$path" >&2
@@ -73,6 +78,7 @@ assert_file_not_exists() {
   local msg="${2:-assert_file_not_exists}"
   if [ ! -e "$path" ]; then
     PASS_COUNT=$((PASS_COUNT + 1))
+    printf '  PASS: %s\n' "$msg"
   else
     FAIL_COUNT=$((FAIL_COUNT + 1))
     printf 'FAIL: %s (unexpected file %s)\n' "$msg" "$path" >&2
@@ -85,6 +91,7 @@ assert_rc() {
   local msg="${3:-assert_rc}"
   if [ "$expected" -eq "$actual" ]; then
     PASS_COUNT=$((PASS_COUNT + 1))
+    printf '  PASS: %s\n' "$msg"
   else
     FAIL_COUNT=$((FAIL_COUNT + 1))
     printf 'FAIL: %s (expected rc=%s, actual rc=%s)\n' \

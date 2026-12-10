@@ -7,7 +7,7 @@
 - **Core Philosophy**:
   1. **Pure Native Stack & Zero-Polling Efficiency**:
      - Pure Native Bash: Lightweight GNU Bash scripts interacting directly with Linux input, AXP228 I2C, sysfs, `systemd`, Polkit, and Wayland primitives (see §2 and `DESIGN.md` Part 1–3).
-     - Isolated Opt-in Kernel Accelerator: `src/`, `tests/`, and default `install.sh` MUST remain 100% Pure Native Bash with zero compiler or external language dependencies; `kernel/upm_mon/` is an isolated opt-in Linux Kernel C (local Kbuild) module directory whose removal MUST leave core UPM 100% operational.
+     - Isolated Opt-in C Modules: `src/`, `tests/`, and default `install.sh` MUST remain 100% Pure Native Bash with zero compiler or external language dependencies; `kernel/upm_mon/` (Kbuild) and `ui/upm_tray/` (GTK3/AppIndicator SNI tray) are isolated opt-in C directories whose removal MUST leave core UPM 100% operational.
      - Event-Driven Zero-Polling: Both background daemons MUST react to kernel, input, udev, and inotify events over FIFOs (`/run/upm/*.fifo`), never via background polling loops.
   2. **Dual-Sided UX Mandate**:
      - **User UX (Zero Burden & Hardware Safety)**: Reliable software replacement for the CM5 AXP228 10-second shutdown freeze, visual 5-second backlight flash warning before forced power-off, non-destructive config/hook upgrades, and emergency manual override during low battery.
@@ -17,16 +17,16 @@
 <strict_stack_boundaries>
 ## 2. Technology Stack & Zero-Dependency Boundaries
 - **Runtime**: GNU Bash (`#!/bin/bash` with mandatory `set -euo pipefail`, except the transparent `src/fakebin/grep` shim) on Raspberry Pi OS (Debian/Ubuntu with `systemd` and Wayland desktop).
-- **Optional Kernel Module (`kernel/upm_mon/` only)**: Isolated opt-in Linux Kernel C built locally via Kbuild (`install_kernel_mon.sh`); never required by `src/`, `tests/`, or default `install.sh`.
+- **Optional C Modules (`kernel/upm_mon/`, `ui/upm_tray/` only)**: Isolated opt-in local-compiled C (`install_kernel_mon.sh` for Kbuild; opt-in `install.sh` prompt for `ui/upm_tray/`); never required by `src/`, `tests/`, or default headless `install.sh`.
 - **Allowed System Primitives** (see `DESIGN.md` Part 1–3):
-  - Hardware, Events & Services: `evtest`, AXP228 I2C (`i2cget`/`i2cset`, CM5 only), Linux sysfs, `udevadm`, `inotifywait`, `stdbuf`, `systemd`/`loginctl`, `modprobe`/`modinfo`/`depmod`, Polkit, and `shutdown`.
+  - Hardware, Events & Services: `evtest`, AXP228 I2C (`i2cget`/`i2cset`, CM5 only), Linux sysfs, `udevadm`, `inotifywait`, `stdbuf`, `systemd`/`loginctl` (including cgroup v2 `systemctl set-property --runtime user.slice AllowedCPUs`), `modprobe`/`modinfo`/`depmod`, Polkit/`pkexec` (zero `sudoers`, zero custom groups), and `shutdown`.
   - Desktop, Integration & Coreutils: `sudo -u` Wayland/D-Bus injection, `notify-send`/`mako`, `pishutdown` (with `fakebin/grep`), optional USM integration, and standard GNU coreutils/text utilities.
 - **Absolute Prohibitions**:
   - FORBIDDEN: Adding Python, Node.js, Perl, Ruby, Go, or Rust runtime dependencies to `src/` or `install.sh`.
   - FORBIDDEN: `package.json`, `requirements.txt`, `node_modules`, or external third-party daemon frameworks.
   - FORBIDDEN: Background `sleep` polling loops for power key, battery, charger, or backlight monitoring.
   - FORBIDDEN: Writing to AXP228 I2C register `0x36` on non-CM5 hardware, or exiting `upm_monitor_power_key` without restoring `ORIG_I2C_VAL` in the `EXIT` trap.
-  - FORBIDDEN: Setting executable (`+x`) permissions on files inside `src/`, `tests/`, or `kernel/` in the repository; `install.sh` and `install_kernel_mon.sh` are the single source of truth for deployment permissions.
+  - FORBIDDEN: Setting executable (`+x`) permissions on files inside `src/`, `tests/`, `kernel/`, or `ui/` in the repository; `install.sh` and `install_kernel_mon.sh` are the single source of truth for deployment permissions.
 </strict_stack_boundaries>
 
 <developer_ux_and_naming_rules>
@@ -34,8 +34,9 @@
 Every AI Agent contributing to this repository MUST uphold these naming disciplines:
 1. **Repository File Map** (see `DESIGN.md` Part 3 for deployed FHS paths and hooks):
    - **Docs & Meta**: `AGENTS.md` (English-only), `DESIGN.md` & `README.md` (bilingual EN/ZH), `VERSION`, and `LICENSE`.
-   - **Installers, Config & Systemd**: `install.sh` (root installer + `upm-uninstall` generator), `install_usm.sh` (non-root USM helper), `install_kernel_mon.sh` (opt-in local Kbuild installer), `conf/upm.conf`, and `systemd/upm_{power_key,batt}_monitor.service`.
-   - **`src/` (stored `0644`)**: `src/upm-cli.sh` (CLI & dual daemons), `src/hooks/upm_hook_*.sh` (lifecycle hooks), and `src/fakebin/grep` (`pishutdown` HID workaround).
+   - **Installers, Config, Polkit & Systemd**: `install.sh` (root installer + `upm-uninstall` generator), `install_usm.sh` (non-root USM helper), `install_kernel_mon.sh` (opt-in local Kbuild installer), `conf/upm.conf`, `conf/profiles.conf`, `polkit/org.uconsole.upm.policy`, and `systemd/{upm_power_key_monitor,upm_batt_monitor,upm-tray}.service`.
+   - **`src/` (stored `0644`)**: `src/upm-cli.sh` (thin CLI entrypoint), `src/lib/*.sh` (sourced pure Bash modules; no shebang/`set -euo pipefail`), `src/upm-ui-helper.sh` (Polkit-restricted whitelist helper), `src/i18n/{en,zh_TW}.sh` (UI language bundles deployed to `/opt/upm/i18n/`), `src/hooks/upm_hook_*.sh` (lifecycle hooks), and `src/fakebin/grep` (`pishutdown` HID workaround).
+   - **`ui/upm_tray/` (stored `0644`)**: Optional GTK3 + `libayatana-appindicator3` right-side SNI system tray C module (`upm_tray_core.{h,c}`, `upm_tray.c`, `test_upm_tray.c`, `Makefile`) run via `systemd --user` (`upm-tray.service`).
    - **`kernel/upm_mon/` (stored `0644`)**: Optional CM5 Linux kernel C module (`upm_mon.c`, `Makefile`) for millisecond-level voltage-sag throttling.
    - **`tests/` (stored `0644`)**: Pure Bash offline mock test suite (`tests/run_tests.sh`, `tests/lib/`, `tests/mocks/`, `tests/cases/`) plus CM5 on-device manual tests (`tests/manual/`, 80-char compliant, never auto-executed by `run_tests.sh`).
 2. **Function Naming**: `upm_cmd_*` (runtime user/auto control commands), `upm_*` (core CLI, monitors, pure decision logic, cleanup handlers), and `_*` (private internal helpers). Strictly prohibit ambiguous or cryptic abbreviations.
@@ -55,20 +56,20 @@ Every AI Agent contributing to this repository MUST uphold these naming discipli
 ## 4. Immutable Architectural Invariants (DO NOT COMPROMISE)
 Every AI agent writing or refactoring code for this project MUST strictly uphold these non-negotiable invariants:
 
-1. **FHS Compliance & Clean Uninstallation** (see `DESIGN.md` Part 3): All deployed artifacts MUST follow FHS, and every system/runtime artifact created by `install.sh`, `install_kernel_mon.sh`, or UPM runtime (including `/lib/modules/<kver>/extra/upm_mon.ko`, `/opt/upm/upm-mon.version`, and `/var/lib/upm/kernel_mon.state`) MUST have a matching removal command in `generate_uninstaller()`, with the explicit exception of user configuration (`/etc/upm/upm.conf`) and hooks (`/opt/upm/hooks/`), which `upm-uninstall` preserves by default. Early-boot module loading via `/etc/modules-load.d/` is strictly forbidden.
-2. **Dual-Service Event-Driven Zero-Polling** (see `DESIGN.md` Part 1–2 & 4): Both daemons MUST block on FIFO-piped kernel/input/udev/inotify events (`evtest --grab` for power key; `udevadm` for battery/DRM/optional `upm_mon` + `inotifywait` for backlight); periodic background polling loops are strictly forbidden, including kernel-side `hrtimer`/`delayed_work` voltage polling (only a one-shot post-throttle recovery timer is permitted in `upm_mon.ko`).
+1. **FHS Compliance & Clean Uninstallation** (see `DESIGN.md` Part 3): All deployed artifacts MUST follow FHS, and every system/runtime artifact created by `install.sh`, `install_kernel_mon.sh`, or UPM runtime (including `/opt/upm/lib`, `/opt/upm/i18n`, `/opt/upm/upm-tray`, `~/.config/systemd/user/upm-tray.service`, `/usr/local/libexec/upm-ui-helper`, `/usr/share/polkit-1/actions/org.uconsole.upm.policy`, `/lib/modules/<kver>/extra/upm_mon.ko`, `/opt/upm/upm-mon.version`, and `/var/lib/upm/kernel_mon.state`) MUST have a matching removal command in `generate_uninstaller()`, with the explicit exception of user configuration (`/etc/upm/upm.conf`, `/etc/upm/profiles.conf`) and hooks (`/opt/upm/hooks/`), which `upm-uninstall` preserves by default. Early-boot module loading via `/etc/modules-load.d/` is strictly forbidden.
+2. **Dual-Service Event-Driven Zero-Polling** (see `DESIGN.md` Part 1–2 & 4): Both daemons MUST block on FIFO-piped kernel/input/udev/inotify events (`evtest --grab` for power key; `udevadm` for battery/DRM/optional `upm_mon` + dual `inotifywait` for backlight and `/run/upm/{ext_display_sleep,mode_reload}`); periodic background polling loops are strictly forbidden, including kernel-side `hrtimer`/`delayed_work` voltage polling (only a one-shot post-throttle recovery timer is permitted in `upm_mon.ko`).
 3. **CM5 Exclusivity, AXP228 Takeover & `EVIOCGRAB` Lock Safety** (see `DESIGN.md` Part 1):
    - `install.sh` and `upm_monitor_power_key()` MUST verify `"Compute Module 5"` before disabling AXP228 reg `0x36` (`0x53`). **CRITICAL RISK**: While disabled, kernel panic or daemon crash leaves no hardware power-off fallback without a battery pull; `ORIG_I2C_VAL` MUST always be backed up before mutation and restored in `upm_power_key_cleanup()` on `EXIT`.
    - `upm_power_key_monitor.service` holds an exclusive `EVIOCGRAB` lock on `axp221-pek`; installers and interactive tests MUST check for locks and stop the service before grabbing the device.
    - `upm_mon.ko` `module_init` MUST verify the `"Compute Module 5"` device-tree model (returning `-ENODEV` otherwise), access AXP228 `regmap` exclusively via public `<linux/mfd/axp20x.h>`, perform all allowlisted threshold writes via masked `regmap_update_bits()` (and `regmap_write_bits()` on `PM_POST_SUSPEND` resume re-apply) with strict-order teardown and register restoration in `module_exit`, and NEVER touch `0x31` (VOFF) or `0x36` (PEK).
 4. **Safe Timer, Debounce & Backlight Restoration Traps** (see `DESIGN.md` Part 1–2): `upm_kill_timer_safely()` MUST verify child ownership (`ppid == $$`) before `kill`/`wait` (CWE-829); debounce subshells MUST trap `SIGTERM SIGINT` and verify monitor liveness (`kill -0 "$monitor_pid"`); `upm_backlight_flash()` MUST trap `SIGTERM SIGINT` and restore original `fb0/blank` and `bl_power`.
-5. **Pure Decision Logic, Atomic State & Low-Battery Breakthrough** (see `DESIGN.md` Part 2):
-   - `upm_decide_target_state()` MUST remain side-effect-free (reading only `$FILE_PATH_LOW_BATT_BREAKTHROUGH` and NEVER reading `/sys/class/upm_mon/`, testable via `upm test_logic`), and manual override flags MUST ONLY be written on manual invocations (`UPM_INVOKE_MANUAL`) via atomic `_atomic_write_flag()`.
-   - Low-battery (`<= 30%`, discharging) manual overrides create `low_battery_breakthrough`, which MUST be cleared when charging begins (treating both `Charging` and `Full` as charging).
+5. **Pure Decision Logic, Atomic State & 3-Layer Priority** (see `DESIGN.md` Part 2):
+   - `upm_decide_target_state()` MUST remain pure and side-effect-free (taking 6 inputs: `bl_power`, `has_ext`, `batt_cap`, `is_charging`, `ultra_active`, `locked_mode`; reading no sysfs or state files and NEVER reading `/sys/class/upm_mon/`, testable via `upm test_logic`).
+   - Persistent Layer 2 mode (`/var/lib/upm/active_mode`) and editable profiles (`/etc/upm/profiles.conf`, parsed via pure `key=value` whitelist and NEVER `source`d) MUST be written atomically (`mkdir -p`, `${file}.tmp.${BASHPID:-$$}`, `chmod 0644`, `mv -f`). Legacy `low_battery_breakthrough` and `*_manual_override` flags are retired and superseded by Layer 2/3 priority (`4%/6%/10%/30%` hysteresis, treating both `Charging` and `Full` as charging).
 6. **Hook Execution & Wayland/D-Bus Injection Security** (see `DESIGN.md` Part 1–2): All hooks MUST run via `_run_hook()` (verifying `-f`/`-x`, bounded by `timeout 30`), and any root service injecting Wayland/D-Bus env via `sudo -u` MUST validate the target UID against active `logind` sessions first.
 7. **Systemd Crash-Loop Protection & Bash Static Hygiene**:
    - Both systemd units MUST define `StartLimitIntervalSec=300` and `StartLimitBurst=5` alongside `Restart=always` and `RestartSec=5`.
-   - All scripts MUST enable `set -euo pipefail` (except the transparent `src/fakebin/grep` shim) and pass `bash -n`, `shellcheck`, and `bash tests/run_tests.sh` with zero errors and zero warnings.
+   - All executable scripts MUST enable `set -euo pipefail` (except the transparent `src/fakebin/grep` shim and sourced libraries `src/lib/*.sh`, `src/i18n/*.sh`) and pass `bash -n`, `shellcheck`, and `bash tests/run_tests.sh` with zero errors and zero warnings.
    - When editing exit traps (`upm_power_key_cleanup`, `upm_batt_cleanup`), disable abort-on-error (`set +e`), guard potentially unset variables with `${VAR:-}`, and guard expected non-zero commands with `|| true`.
 </architectural_invariants>
 
@@ -107,7 +108,7 @@ Every AI agent writing or refactoring code for this project MUST strictly uphold
 3. **No Inline Script Injection**:
    - Avoid opaque inline eval/script injection commands; keep verification transparent and reproducible.
 4. **Repository Permission Invariants**:
-   - Do NOT commit `+x` permissions on files under `src/`, `tests/`, or `kernel/` (enforced by `tests/run_tests.sh`); `install.sh` and `install_kernel_mon.sh` apply deployed target permissions (`/usr/local/bin/upm`, `/usr/local/bin/upm-uninstall`, `/opt/upm/hooks/*.sh`, `~/.local/fakebin/grep`, `/lib/modules/<kver>/extra/upm_mon.ko`).
+   - Do NOT commit `+x` permissions on files under `src/`, `tests/`, `kernel/`, or `ui/` (enforced by `tests/run_tests.sh`); `install.sh` and `install_kernel_mon.sh` apply deployed target permissions (`/usr/local/bin/upm`, `/usr/local/bin/upm-uninstall`, `/usr/local/libexec/upm-ui-helper`, `/opt/upm/upm-tray`, `/opt/upm/hooks/*.sh`, `~/.local/fakebin/grep`, `/lib/modules/<kver>/extra/upm_mon.ko`).
 
 ### 5.3 Release Discipline & Documentation Sync
 1. **Root-Cause Fixes Only (Zero Bug Masking)**:
@@ -129,7 +130,7 @@ Every AI agent and contributor must uphold these core UX disciplines:
 1. **No Presumed Assumptions (Evidence-Grounded Diagnosis)**:
    - Ground every root-cause claim in exact source lines and runtime logs (`journalctl -u upm_power_key_monitor.service`, `journalctl -u upm_batt_monitor.service`, `/var/log/upm.log`). Explicitly separate verified facts from unverified hypotheses.
 2. **Non-Intrusive Upgrades & Safe Defaults**:
-   - `install.sh` MUST preserve existing `/etc/upm/upm.conf` and prompt before overwriting modified hooks, clearly logging every action taken.
+   - `install.sh` MUST preserve existing `/etc/upm/upm.conf` and `/etc/upm/profiles.conf` and prompt before overwriting modified hooks, clearly logging every action taken.
 3. **Truthful, Deterministic State**:
    - Never report false success or silently ignore sysfs/I2C write failures. Log errors explicitly and log clamping decisions when user inputs exceed hardware bounds.
 </user_respect_and_non_intrusive_ux>

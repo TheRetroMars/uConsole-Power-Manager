@@ -11,6 +11,8 @@ if [ -z "${UPM_LIB_DIR:-}" ]; then
 fi
 # shellcheck source=common.sh
 source "${UPM_LIB_DIR}/common.sh"
+# shellcheck source=profiles.sh
+source "${UPM_LIB_DIR}/profiles.sh"
 # shellcheck source=hardware.sh
 source "${UPM_LIB_DIR}/hardware.sh"
 # shellcheck source=policy.sh
@@ -53,6 +55,13 @@ upm_batt_cleanup() {
   if [ -n "${BATT_INOTIFY_PID:-}" ]; then
     kill "$BATT_INOTIFY_PID" 2>/dev/null || true
   fi
+  if [ -n "${BATT_RUN_INOTIFY_PID:-}" ]; then
+    kill "$BATT_RUN_INOTIFY_PID" 2>/dev/null || true
+  fi
+  if [ "${BATT_IS_DRY_RUN:-false}" != "true" ]; then
+    systemctl set-property --runtime user.slice \
+      AllowedCPUs=0-3 2>/dev/null || true
+  fi
   rm -f "$FILE_PATH_BATTERY_LOCK" || true
   if [ -n "${BATT_FIFO_PATH:-}" ]; then
     rm -f "$BATT_FIFO_PATH" || true
@@ -82,48 +91,27 @@ upm_batt_cleanup() {
 # ==============================================================================
 upm_check_and_fire_battery_hooks() {
   local is_dry_run="${1:-false}"
-  local cur_b hook_script
-
-  if [[ "$HW_IS_CHARGING" == "true" \
-     && -f "$FILE_PATH_LOW_BATT_BREAKTHROUGH" ]]; then
-    if [[ "$is_dry_run" == true ]]; then
-      log_msg "WARN" "(DRY RUN) Would remove low_battery_breakthrough flag."
-    elif ! rm -f "$FILE_PATH_LOW_BATT_BREAKTHROUGH" 2>/dev/null; then
-      log_msg "ERROR" "Failed to remove low_battery_breakthrough flag"
-    fi
-  fi
+  local hook_script
 
   if [[ -n "$LAST_IS_CHARGING" \
      && "$HW_IS_CHARGING" != "$LAST_IS_CHARGING" ]]; then
     log_msg "DEBUG" \
       "[Eval] Charging changed: $LAST_IS_CHARGING -> $HW_IS_CHARGING"
-    if [[ "$HW_IS_CHARGING" == "true" ]]; then
-      cur_b=$(_get_current_brightness)
-      if [[ "$cur_b" -lt "$UPM_BRIGHTNESS_DEFAULT" ]]; then
-        log_msg "INFO" \
-          "Charging detected, bumping brightness to $UPM_BRIGHTNESS_DEFAULT."
-        if [[ "$is_dry_run" == true ]]; then
-          log_msg "WARN" "(DRY RUN) Would bump brightness."
-        else
-          upm_cmd_bright "$UPM_BRIGHTNESS_DEFAULT" "$UPM_INVOKE_AUTO" || true
-        fi
-      fi
-    fi
   fi
   LAST_IS_CHARGING="$HW_IS_CHARGING"
 
-  if [[ "$HW_BATT_CAP" -le "$UPM_BATT_CAP_LOW" \
-     && "$HW_IS_CHARGING" == "false" \
-     && ! -f "$FILE_PATH_LOW_BATT_BREAKTHROUGH" ]]; then
-    cur_b=$(_get_current_brightness)
-    if [[ "$cur_b" -gt "$UPM_BRIGHTNESS_LOW_BATT" ]]; then
-      log_msg "WARN" \
-        "Low battery limit. Forcing brightness to $UPM_BRIGHTNESS_LOW_BATT."
-      if [[ "$is_dry_run" == true ]]; then
-        log_msg "WARN" "(DRY RUN) Would dim brightness."
-      else
-        upm_cmd_bright "$UPM_BRIGHTNESS_LOW_BATT" "$UPM_INVOKE_AUTO" || true
-      fi
+  if [[ "$HW_IS_CHARGING" == "true" \
+     || "$HW_BATT_CAP" -gt "$UPM_BATT_CAP_LOW" \
+     || "$HW_LOCKED_MODE" == "auto" ]]; then
+    LAST_LAYER2_LOW_NOTIFIED="false"
+  elif [[ "$HW_BATT_CAP" -ge "$UPM_ULTRA_ENTER_DISCHARGE_PCT" \
+     && "$LAST_LAYER2_LOW_NOTIFIED" != "true" ]]; then
+    LAST_LAYER2_LOW_NOTIFIED="true"
+    if [[ "$is_dry_run" == true ]]; then
+      log_msg "WARN" "(DRY RUN) Layer 2 low-battery notice ($HW_LOCKED_MODE)."
+    else
+      upm_notify_user \
+        "Low battery (${HW_BATT_CAP}%): manual mode ($HW_LOCKED_MODE) active."
     fi
   fi
 
@@ -155,28 +143,61 @@ upm_check_and_fire_battery_hooks() {
 }
 
 # ==============================================================================
+# _upm_sync_monitor_state
+#
+# Refreshes HW_LOCKED_MODE from active_mode and (non-dry-run) HW_ULTRA_ACTIVE
+# from runtime_state.
+# ==============================================================================
+_upm_sync_monitor_state() {
+  local is_dry_run="${1:-false}"
+  HW_LOCKED_MODE=$(_upm_read_active_mode)
+
+  if [[ "$is_dry_run" != true ]]; then
+    HW_ULTRA_ACTIVE="false"
+    if [ -r "$FILE_PATH_RUNTIME_STATE" ]; then
+      local line
+      while IFS= read -r line || [ -n "${line:-}" ]; do
+        _upm_read_kv_line "$line" || continue
+        if [ "$UPM_KV_KEY" = "ULTRA_ACTIVE" ] \
+           && [ "$UPM_KV_VAL" = "true" ]; then
+          HW_ULTRA_ACTIVE="true"
+        fi
+      done < "$FILE_PATH_RUNTIME_STATE"
+    fi
+  fi
+}
+
+# ==============================================================================
 # upm_apply_system_state
 #
-# Applies the target system state in a delayed background process.
-#
-# Globals:
-#   TIMER_PID
-#   BATT_FREQ_MODE_POWER_SAVE
-#   BATT_FREQ_MODE_NORMAL
-# Arguments:
-#   $1 - target: The target state to apply.
-#   $2 - is_dry_run: If true, skips hardware modification.
-# Outputs:
-#   None
-# Returns:
-#   0 on success.
+# Applies target profile either synchronously (0s) or via debounced subshell.
 # ==============================================================================
 upm_apply_system_state() {
   local target="$1"
   local is_dry_run="$2"
+  local immediate="${3:-false}"
   local monitor_pid="$$"
 
   upm_kill_timer_safely
+
+  if [[ "$target" == "ultra" || "$immediate" == "true" ]]; then
+    if [[ "$is_dry_run" == true ]]; then
+      log_msg "WARN" "(DRY RUN) Applying state immediately: $target"
+      if [[ "$target" == "ultra" ]]; then
+        HW_ULTRA_ACTIVE="true"
+      else
+        HW_ULTRA_ACTIVE="false"
+      fi
+      return 0
+    fi
+    _upm_apply_profile "$target" || true
+    if [[ "$target" == "ultra" ]]; then
+      HW_ULTRA_ACTIVE="true"
+    else
+      HW_ULTRA_ACTIVE="false"
+    fi
+    return 0
+  fi
 
   (
     local sleep_pid=""
@@ -186,15 +207,12 @@ upm_apply_system_state() {
       fi
       exit 0
     ' SIGTERM SIGINT
-    # Debounce: Wait before applying to prevent thrashing from rapid
-    # state changes (e.g. plugging/unplugging).
     local d_sec="$UPM_BATT_STATE_DEBOUNCE_SEC"
     log_msg "INFO" \
       "[Debounce] Delaying state ($target) for ${d_sec}s..."
     sleep "$d_sec" &
     sleep_pid=$!
     wait "$sleep_pid" 2>/dev/null || true
-    # Verify parent is still alive to prevent orphan execution
     if ! kill -0 "$monitor_pid" 2>/dev/null; then
       log_msg "DEBUG" "[Debounce] Parent gone. Aborting."
       exit 0
@@ -202,20 +220,12 @@ upm_apply_system_state() {
     log_msg "DEBUG" "[Debounce] Delay completed. Applying state."
 
     if [[ "$is_dry_run" == true ]]; then
-      log_msg "WARN" "(DRY RUN) Applying CPU state: $target"
-      if [[ "$target" == "$BATT_FREQ_MODE_POWER_SAVE" ]]; then
-        upm_notify_user "(DRY RUN) Powersave mode (CPU minimum freq)"
-      elif [[ "$target" == "$BATT_FREQ_MODE_NORMAL" ]]; then
-        upm_notify_user "(DRY RUN) Normal mode (CPU dynamic freq)"
-      fi
+      log_msg "WARN" "(DRY RUN) Applying profile state: $target"
+      upm_notify_user "(DRY RUN) Profile mode: $target"
       exit 0
     fi
 
-    if [[ "$target" == "$BATT_FREQ_MODE_POWER_SAVE" ]]; then
-      upm_cmd_power "$UPM_MODE_POWERSAVE" "$UPM_INVOKE_AUTO" || true
-    elif [[ "$target" == "$BATT_FREQ_MODE_NORMAL" ]]; then
-      upm_cmd_power "$UPM_MODE_BALANCE" "$UPM_INVOKE_AUTO" || true
-    fi
+    _upm_apply_profile "$target" || true
   ) &
   TIMER_PID=$!
 }
@@ -240,10 +250,11 @@ upm_apply_system_state() {
 # ==============================================================================
 upm_monitor_battery() {
   local is_dry_run="${1:-false}"
-  local p_ov b_ov lock_pid current_target
+  local lock_pid current_target
   BATT_CLEAN_EXIT="false"
   BATT_IS_DRY_RUN="$is_dry_run"
   KMON_STATE_MARKED_RUNNING="false"
+  BATT_RUN_INOTIFY_PID=""
 
   # Best effort runtime dir creation.
   mkdir -p "$DIR_PATH_RUN" 2>/dev/null || true
@@ -265,15 +276,19 @@ upm_monitor_battery() {
     log_msg "INFO" "Starting battery monitor..."
   fi
 
-  current_target="$BATT_FREQ_MODE_NORMAL"
+  current_target=""
   BATT_FIFO_PATH="${DIR_PATH_RUN}/upm_events_$$.fifo"
 
   LAST_BATT_LEVEL=""
   LAST_IS_CHARGING=""
+  LAST_BL_POWER=""
+  LAST_LAYER2_LOW_NOTIFIED="false"
   HW_BL_POWER="0"
   HW_HAS_EXT="false"
   HW_BATT_CAP="100"
   HW_IS_CHARGING="false"
+  HW_ULTRA_ACTIVE="false"
+  HW_LOCKED_MODE="auto"
 
   rm -f "$BATT_FIFO_PATH" 2>/dev/null || true
   if ! mkfifo "$BATT_FIFO_PATH"; then
@@ -286,38 +301,14 @@ upm_monitor_battery() {
 
   _upm_probe_kernel_mon "$is_dry_run"
   upm_read_hardware_sensors
+  LAST_BL_POWER="$HW_BL_POWER"
+  _upm_sync_monitor_state "$is_dry_run"
   upm_check_and_fire_battery_hooks "$is_dry_run"
-
-  # Boot Pre-flight and persistence recovery
-  if [[ "$is_dry_run" != true ]]; then
-    if [[ "$HW_BATT_CAP" -le "$UPM_BATT_CAP_LOW" \
-       && "$HW_IS_CHARGING" == "false" \
-       && ! -f "$FILE_PATH_LOW_BATT_BREAKTHROUGH" ]]; then
-      log_msg "WARN" \
-        "Low battery on boot. Forcing powersave and low brightness."
-      upm_cmd_power "$UPM_MODE_POWERSAVE" "$UPM_INVOKE_AUTO" || true
-      upm_cmd_bright "$UPM_BRIGHTNESS_LOW_BATT" "$UPM_INVOKE_AUTO" || true
-      current_target="$BATT_FREQ_MODE_POWER_SAVE"
-    else
-      if [[ -f "$FILE_PATH_POWER_MANUAL_OVERRIDE" ]]; then
-        p_ov=$(cat "$FILE_PATH_POWER_MANUAL_OVERRIDE" 2>/dev/null || true)
-        if [[ -n "$p_ov" ]]; then
-          upm_cmd_power "$p_ov" "$UPM_INVOKE_AUTO" || true
-        fi
-      fi
-      if [[ -f "$FILE_PATH_BRIGHT_MANUAL_OVERRIDE" ]]; then
-        b_ov=$(cat "$FILE_PATH_BRIGHT_MANUAL_OVERRIDE" 2>/dev/null || true)
-        if [[ -n "$b_ov" ]]; then
-          upm_cmd_bright "$b_ov" "$UPM_INVOKE_AUTO" || true
-        fi
-      fi
-    fi
-  fi
 
   local init_target
   init_target=$(upm_evaluate_system_state "$current_target")
   if [ "$init_target" != "none" ]; then
-    upm_apply_system_state "$init_target" "$is_dry_run"
+    upm_apply_system_state "$init_target" "$is_dry_run" "true"
     current_target="$init_target"
   fi
 
@@ -328,6 +319,13 @@ upm_monitor_battery() {
     inotifywait -m -e modify "$bl_path/bl_power" \
       > "$BATT_FIFO_PATH" 2>/dev/null &
     BATT_INOTIFY_PID=$!
+  fi
+
+  if command -v inotifywait >/dev/null 2>&1; then
+    stdbuf -oL inotifywait -m -e close_write,moved_to,delete \
+      --include '/(ext_display_sleep|mode_reload)$' \
+      --format '%f' "$DIR_PATH_RUN" > "$BATT_FIFO_PATH" 2>/dev/null &
+    BATT_RUN_INOTIFY_PID=$!
   fi
 
   local udev_args=(monitor --kernel --subsystem-match=power_supply
@@ -343,6 +341,9 @@ upm_monitor_battery() {
     wait "$udev_child" 2>/dev/null || true
     if [ -n "${BATT_INOTIFY_PID:-}" ]; then
       kill "$BATT_INOTIFY_PID" 2>/dev/null || true
+    fi
+    if [ -n "${BATT_RUN_INOTIFY_PID:-}" ]; then
+      kill "$BATT_RUN_INOTIFY_PID" 2>/dev/null || true
     fi
   ) &
   BATT_UDEV_PID=$!
@@ -360,16 +361,35 @@ upm_monitor_battery() {
       continue
     fi
 
+    local is_reload="false"
+    if [[ "$line" == "mode_reload" ]]; then
+      is_reload="true"
+    fi
+
     upm_read_hardware_sensors
+    _upm_sync_monitor_state "$is_dry_run"
     upm_check_and_fire_battery_hooks "$is_dry_run"
 
-    local new_target
-    new_target=$(upm_evaluate_system_state "$current_target")
-
-    if [ "$new_target" != "none" ]; then
-      upm_apply_system_state "$new_target" "$is_dry_run"
-      current_target="$new_target"
+    local is_wake="false"
+    if [[ "$LAST_BL_POWER" == "$UPM_BL_POWER_OFF" \
+       && "$HW_BL_POWER" != "$UPM_BL_POWER_OFF" ]]; then
+      is_wake="true"
     fi
+
+    local calc_tgt
+    calc_tgt=$(upm_decide_target_state \
+      "$HW_BL_POWER" "$HW_HAS_EXT" "$HW_BATT_CAP" "$HW_IS_CHARGING" \
+      "$HW_ULTRA_ACTIVE" "$HW_LOCKED_MODE")
+
+    if [[ "$is_reload" == "true" || "$is_wake" == "true" ]]; then
+      upm_apply_system_state "$calc_tgt" "$is_dry_run" "true"
+      current_target="$calc_tgt"
+    elif [[ "$calc_tgt" != "none" && "$calc_tgt" != "$current_target" ]]; then
+      upm_apply_system_state "$calc_tgt" "$is_dry_run" "false"
+      current_target="$calc_tgt"
+    fi
+
+    LAST_BL_POWER="$HW_BL_POWER"
   done < "$BATT_FIFO_PATH"
 
   log_msg "ERROR" "Battery monitor loop unexpectedly closed (EOF). Exiting..."

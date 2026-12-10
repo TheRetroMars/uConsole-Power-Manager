@@ -11,8 +11,12 @@ if [ -z "${UPM_LIB_DIR:-}" ]; then
 fi
 # shellcheck source=common.sh
 source "${UPM_LIB_DIR}/common.sh"
+# shellcheck source=profiles.sh
+source "${UPM_LIB_DIR}/profiles.sh"
 # shellcheck source=hardware.sh
 source "${UPM_LIB_DIR}/hardware.sh"
+# shellcheck source=policy.sh
+source "${UPM_LIB_DIR}/policy.sh"
 
 # ==============================================================================
 # upm_enable
@@ -263,129 +267,233 @@ upm_version() {
 }
 
 # ==============================================================================
-# _upm_handle_manual_override
+# _upm_is_batt_daemon_alive
 #
-# Checks if an action is manual and handles low battery breakthrough.
-#
-# Globals:
-#   SYS_PATH_BATT
-# Arguments:
-#   $1 - is_auto: "auto" or "manual"
-#   $2 - cmd_type: "power" or "bright"
-# Outputs:
-#   Logs warning if breakthrough occurs.
-# Returns:
-#   0 on success.
+# Returns 0 if the battery monitor daemon PID in lock file is alive.
 # ==============================================================================
-_upm_handle_manual_override() {
-  local is_auto="$1"
-  local cmd_type="$2"
-  if [[ "$is_auto" == "$UPM_INVOKE_MANUAL" ]]; then
-    local batt_cap is_charging status batt_path
-    _get_batt_path
-    batt_path="$SYS_PATH_BATT"
-    if [[ -n "$batt_path" && -f "$batt_path/capacity" ]]; then
-      batt_cap=$(cat "$batt_path/capacity" 2>/dev/null || true)
-      [[ "$batt_cap" =~ ^[0-9]+$ ]] || batt_cap="$UPM_BATT_CAP_FULL"
-      status=$(cat "$batt_path/status" 2>/dev/null || true)
-      [ -n "$status" ] || status="$UPM_BATT_STATE_DISCHARGING"
-    else
-      batt_cap="$UPM_BATT_CAP_FULL"
-      status="$UPM_BATT_STATE_DISCHARGING"
-    fi
-    is_charging="false"
-    if [[ "$status" == "$UPM_BATT_STATE_CHARGING" \
-       || "$status" == "$UPM_BATT_STATE_FULL" ]]; then
-      is_charging="true"
-    fi
-    if [[ "$batt_cap" -le "$UPM_BATT_CAP_LOW" \
-       && "$is_charging" == "false" ]]; then
-      log_msg "WARN" "Emergency breakthrough: manual $cmd_type override."
-      _ensure_upm_state_dir
-      if ! touch "$FILE_PATH_LOW_BATT_BREAKTHROUGH" 2>/dev/null; then
-        log_msg "ERROR" "Failed to create low_battery_breakthrough flag"
-      fi
-    fi
+_upm_is_batt_daemon_alive() {
+  local pid=""
+  if [ -r "$FILE_PATH_BATTERY_LOCK" ]; then
+    pid=$(cat "$FILE_PATH_BATTERY_LOCK" 2>/dev/null || true)
   fi
+  [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null
+}
+
+# ==============================================================================
+# _upm_read_active_mode
+#
+# Reads persisted Layer 2 mode (powersave|custom) or falls back to auto.
+# ==============================================================================
+_upm_read_active_mode() {
+  local val=""
+  if [ -r "$FILE_PATH_ACTIVE_MODE" ]; then
+    val=$(cat "$FILE_PATH_ACTIVE_MODE" 2>/dev/null || true)
+  fi
+  case "$val" in
+    powersave|custom) printf '%s\n' "$val" ;;
+    *) printf 'auto\n' ;;
+  esac
+}
+
+# ==============================================================================
+# _upm_get_effective_mode
+#
+# Resolves the currently active profile mode (trusting runtime_state only when
+# the battery daemon is alive and runtime_state is readable).
+# ==============================================================================
+_upm_get_effective_mode() {
+  if _upm_is_batt_daemon_alive && [ -r "$FILE_PATH_RUNTIME_STATE" ]; then
+    local line eff=""
+    while IFS= read -r line || [ -n "${line:-}" ]; do
+      _upm_read_kv_line "$line" || continue
+      if [ "$UPM_KV_KEY" = "EFFECTIVE_MODE" ]; then
+        eff="$UPM_KV_VAL"
+        break
+      fi
+    done < "$FILE_PATH_RUNTIME_STATE"
+    case "$eff" in
+      ac|normal|powersave|custom|ultra)
+        printf '%s\n' "$eff"
+        return 0
+        ;;
+    esac
+  fi
+
+  upm_read_hardware_sensors
+  local locked
+  locked=$(_upm_read_active_mode)
+  upm_decide_target_state "$HW_BL_POWER" "$HW_HAS_EXT" \
+    "$HW_BATT_CAP" "$HW_IS_CHARGING" "false" "$locked"
+}
+
+# ==============================================================================
+# _upm_notify_or_apply_mode
+#
+# Single-writer protocol: signals live daemon via atomic mode_reload flag, or
+# computes and applies directly when daemon is stopped.
+# ==============================================================================
+_upm_notify_or_apply_mode() {
+  local filter_profile="${1:-}"
+  if _upm_is_batt_daemon_alive; then
+    _atomic_write_flag "$FILE_PATH_MODE_RELOAD" "1"
+    return 0
+  fi
+
+  upm_read_hardware_sensors
+  local locked eff
+  locked=$(_upm_read_active_mode)
+  eff=$(upm_decide_target_state "$HW_BL_POWER" "$HW_HAS_EXT" \
+    "$HW_BATT_CAP" "$HW_IS_CHARGING" "false" "$locked")
+  if [ -z "$filter_profile" ] || [ "$eff" = "$filter_profile" ]; then
+    _upm_apply_profile "$eff"
+  fi
+}
+
+# ==============================================================================
+# _upm_update_active_profile_bright
+#
+# Syncs a manual/hotkey brightness value into the active profile in
+# profiles.conf.
+# ==============================================================================
+_upm_update_active_profile_bright() {
+  local mode="$1"
+  local new_b="$2"
+  _upm_load_profiles
+  case "$mode" in
+    ac) UPM_PROFILE_AC_BRIGHT="$new_b" ;;
+    normal) UPM_PROFILE_NORMAL_BRIGHT="$new_b" ;;
+    powersave) UPM_PROFILE_POWERSAVE_BRIGHT="$new_b" ;;
+    custom) UPM_PROFILE_CUSTOM_BRIGHT="$new_b" ;;
+    *) return 0 ;;
+  esac
+  _upm_save_profiles
+}
+
+# ==============================================================================
+# upm_cmd_mode
+#
+# Sets Layer 2 operating mode (auto, powersave, or custom).
+# ==============================================================================
+upm_cmd_mode() {
+  local target="${1:-}"
+  case "$target" in
+    auto|powersave|custom) ;;
+    *)
+      log_msg "ERROR" "Invalid mode: $target. Use auto, powersave, or custom."
+      return 1
+      ;;
+  esac
+  _ensure_upm_state_dir
+  _atomic_write_flag "$FILE_PATH_ACTIVE_MODE" "$target"
+  log_msg "INFO" "Active mode set to $target"
+  _upm_notify_or_apply_mode ""
+}
+
+# ==============================================================================
+# upm_cmd_set_profile
+#
+# Updates one key (cores|freq|bright) of an editable profile and reloads.
+# ==============================================================================
+upm_cmd_set_profile() {
+  local profile="${1:-}"
+  local key="${2:-}"
+  local val="${3:-}"
+
+  case "$profile" in
+    ac|normal|powersave|custom) ;;
+    *)
+      log_msg "ERROR" "Invalid profile: $profile"
+      return 1
+      ;;
+  esac
+  case "$key:$val" in
+    cores:1|cores:2|cores:4) ;;
+    freq:1500000|freq:1700000|freq:2000000|freq:2200000|freq:2400000) ;;
+    bright:[2-9]) ;;
+    *)
+      log_msg "ERROR" "Invalid profile setting: $key=$val"
+      return 1
+      ;;
+  esac
+
+  _upm_load_profiles
+  case "${profile}:${key}" in
+    ac:cores) UPM_PROFILE_AC_CORES="$val" ;;
+    ac:freq) UPM_PROFILE_AC_FREQ="$val" ;;
+    ac:bright) UPM_PROFILE_AC_BRIGHT="$val" ;;
+    normal:cores) UPM_PROFILE_NORMAL_CORES="$val" ;;
+    normal:freq) UPM_PROFILE_NORMAL_FREQ="$val" ;;
+    normal:bright) UPM_PROFILE_NORMAL_BRIGHT="$val" ;;
+    powersave:cores) UPM_PROFILE_POWERSAVE_CORES="$val" ;;
+    powersave:freq) UPM_PROFILE_POWERSAVE_FREQ="$val" ;;
+    powersave:bright) UPM_PROFILE_POWERSAVE_BRIGHT="$val" ;;
+    custom:cores) UPM_PROFILE_CUSTOM_CORES="$val" ;;
+    custom:freq) UPM_PROFILE_CUSTOM_FREQ="$val" ;;
+    custom:bright) UPM_PROFILE_CUSTOM_BRIGHT="$val" ;;
+  esac
+  _upm_save_profiles || return 1
+  log_msg "INFO" "Updated profile $profile: $key=$val"
+  _upm_notify_or_apply_mode "$profile"
+}
+
+# ==============================================================================
+# upm_cmd_reset_profile
+#
+# Resets one editable profile to factory defaults and reloads.
+# ==============================================================================
+upm_cmd_reset_profile() {
+  local profile="${1:-}"
+  case "$profile" in
+    ac|normal|powersave|custom) ;;
+    *)
+      log_msg "ERROR" "Invalid profile: $profile"
+      return 1
+      ;;
+  esac
+  _upm_load_profiles
+  _upm_reset_profile_defaults "$profile"
+  _upm_save_profiles || return 1
+  log_msg "INFO" "Reset profile $profile to factory defaults"
+  _upm_notify_or_apply_mode "$profile"
 }
 
 # ==============================================================================
 # upm_cmd_power
 #
-# Sets CPU power mode (powersave or balance).
-#
-# Globals:
-#   DIR_PATH_CPU_POLICY
-#   HOOK_FREQ_POWERSAVE, HOOK_FREQ_RESTORE
-# Arguments:
-#   $1 - target: 'powersave' or 'balance'.
-#   $2 - is_auto: 'auto' or 'manual' (default: 'manual').
-# Outputs:
-#   None
-# Returns:
-#   0 on success.
+# Backward-compatible power command redirecting to upm_cmd_mode.
 # ==============================================================================
 upm_cmd_power() {
   local target="${1:-}"
-  local is_auto="${2:-$UPM_INVOKE_MANUAL}"
-  local flag_file="$FILE_PATH_POWER_MANUAL_OVERRIDE"
-  local hw_max
-  if [[ "$target" == "$UPM_MODE_POWERSAVE" ]]; then
-    _ensure_upm_state_dir
-    log_msg "INFO" "Setting CPU power mode to powersave (1.5GHz)"
-    # Best effort sysfs writes.
-    if ! { printf '%s\n' "$UPM_CPU_FREQ_POWERSAVE" \
-      > "$DIR_PATH_CPU_POLICY/scaling_max_freq"; } 2>/dev/null; then
-      log_msg "ERROR" "Failed to set powersave scaling_max_freq"
-    fi
-    if [[ "$is_auto" == "$UPM_INVOKE_MANUAL" ]]; then
-      _atomic_write_flag "$flag_file" "$UPM_MODE_POWERSAVE"
-    fi
-    _run_hook "$HOOK_FREQ_POWERSAVE"
-  elif [[ "$target" == "$UPM_MODE_BALANCE" ]]; then
-    _upm_handle_manual_override "$is_auto" "power"
-    _ensure_upm_state_dir
-    log_msg "INFO" "Setting CPU power mode to balance (2.4GHz)"
-    hw_max=$(cat "$DIR_PATH_CPU_POLICY/cpuinfo_max_freq" 2>/dev/null) || true
-    [[ -n "$hw_max" ]] || hw_max="$UPM_CPU_FREQ_MAX"
-    # Best effort sysfs writes.
-    if ! { printf '%s\n' "$hw_max" \
-      > "$DIR_PATH_CPU_POLICY/scaling_max_freq"; } 2>/dev/null; then
-      log_msg "ERROR" "Failed to set balance scaling_max_freq"
-    fi
-    if ! { printf '%s\n' "$UPM_GOV_ONDEMAND" \
-      > "$DIR_PATH_CPU_POLICY/scaling_governor"; } 2>/dev/null; then
-      log_msg "ERROR" "Failed to set scaling_governor to ondemand"
-    fi
-    if [[ "$is_auto" == "$UPM_INVOKE_MANUAL" ]]; then
-      _atomic_write_flag "$flag_file" "$UPM_MODE_BALANCE"
-    fi
-    _run_hook "$HOOK_FREQ_RESTORE"
-  else
-    log_msg "ERROR" "Invalid power mode: $target. Use 'powersave' or 'balance'."
-    return 1
-  fi
+  case "$target" in
+    powersave)
+      upm_cmd_mode "powersave"
+      ;;
+    balance|normal)
+      upm_cmd_mode "auto"
+      ;;
+    *)
+      log_msg "ERROR" \
+        "Invalid power mode: $target. Use powersave, balance, or normal."
+      return 1
+      ;;
+  esac
 }
 
 # ==============================================================================
 # upm_cmd_bright
 #
-# Sets screen brightness.
-#
-# Globals:
-#   SYS_PATH_BACKLIGHT
-# Arguments:
-#   $1 - target: 1-9, up, or down.
-#   $2 - is_auto: 'auto' or 'manual' (default: 'manual').
-# Outputs:
-#   None
-# Returns:
-#   0 on success.
+# Sets screen brightness manually and syncs into the active profile.
+# Rejects writes when Layer 3 ultra-powersave is active.
 # ==============================================================================
 upm_cmd_bright() {
   local target="${1:-}"
-  local is_auto="${2:-$UPM_INVOKE_MANUAL}"
-  local flag_file="$FILE_PATH_BRIGHT_MANUAL_OVERRIDE"
+  local eff_mode
+  eff_mode=$(_upm_get_effective_mode)
+  if [[ "$eff_mode" == "ultra" ]]; then
+    log_msg "WARN" "Brightness locked in ultra-powersave mode."
+    return 1
+  fi
+
   local bl_path max_b cur_b new_b
   _get_backlight_path
   bl_path="$SYS_PATH_BACKLIGHT"
@@ -402,32 +510,21 @@ upm_cmd_bright() {
     new_b=$((cur_b + 1))
   elif [[ "$target" == "down" ]]; then
     new_b=$((cur_b - 1))
-  elif [[ "$target" =~ ^[1-9]$ ]]; then
+  elif [[ "$target" =~ ^[2-9]$ ]]; then
     new_b="$target"
   else
-    log_msg "ERROR" "Invalid brightness: $target. Use 1-9, up, or down."
+    log_msg "ERROR" "Invalid brightness: $target. Use 2-9, up, or down."
     return 1
   fi
 
   if [[ "$new_b" -gt "$max_b" ]]; then
     new_b="$max_b"
     log_msg "INFO" "Brightness clamped to maximum ($max_b)"
-  elif [[ "$new_b" -lt 1 ]]; then
-    new_b=1
-    log_msg "INFO" "Brightness clamped to minimum (1)"
+  elif [[ "$new_b" -lt 2 ]]; then
+    new_b=2
+    log_msg "INFO" "Brightness clamped to minimum (2)"
   fi
 
-  if [[ "$new_b" -gt "$UPM_BRIGHTNESS_LOW_BATT" ]]; then
-    _upm_handle_manual_override "$is_auto" "bright"
-  fi
-  _ensure_upm_state_dir
-
-  log_msg "INFO" "Setting brightness to $new_b"
-  # Best effort sysfs writes.
-  if ! { printf '%s\n' "$new_b" > "$bl_path/brightness"; } 2>/dev/null; then
-    log_msg "ERROR" "Failed to apply brightness to $bl_path/brightness"
-  fi
-  if [[ "$is_auto" == "$UPM_INVOKE_MANUAL" ]]; then
-    _atomic_write_flag "$flag_file" "$new_b"
-  fi
+  _upm_write_brightness "$new_b" || true
+  _upm_update_active_profile_bright "$eff_mode" "$new_b" || true
 }

@@ -25,6 +25,8 @@ _upm_resolve_lib_dir() {
 UPM_LIB_DIR="$(_upm_resolve_lib_dir)"
 # shellcheck source=lib/common.sh
 source "${UPM_LIB_DIR}/common.sh"
+# shellcheck source=lib/profiles.sh
+source "${UPM_LIB_DIR}/profiles.sh"
 # shellcheck source=lib/hardware.sh
 source "${UPM_LIB_DIR}/hardware.sh"
 # shellcheck source=lib/policy.sh
@@ -65,7 +67,10 @@ print_help() {
   echo "  stop                    Stop background monitoring."
   echo "  restart                 Restart background monitoring."
   echo "  power [powersave|balance] Set CPU power mode."
-  echo "  bright [1-9|up|down]      Adjust screen brightness."
+  echo "  mode [auto|powersave|custom] Set Layer 2 operating mode."
+  echo "  set-profile <p> <k> <v>   Update profile setting."
+  echo "  reset-profile <p>         Reset profile to factory defaults."
+  echo "  bright [2-9|up|down]      Adjust screen brightness."
   echo ""
   echo "Device Control Commands:"
   echo "  device_sleep_or_resume  Toggle deep sleep state (FB and Backlight)."
@@ -139,6 +144,31 @@ main() {
     *) UPM_ENABLE_KERNEL_MON="auto" ;;
   esac
 
+  if [[ "$UPM_BATT_CAP_LOW" =~ ^[0-9]+$ ]]; then
+    UPM_BATT_CAP_LOW=$((10#$UPM_BATT_CAP_LOW))
+  else
+    UPM_BATT_CAP_LOW=30
+  fi
+  if [[ "$UPM_ULTRA_ENTER_DISCHARGE_PCT" =~ ^[0-9]+$ ]]; then
+    UPM_ULTRA_ENTER_DISCHARGE_PCT=$((10#$UPM_ULTRA_ENTER_DISCHARGE_PCT))
+  else
+    UPM_ULTRA_ENTER_DISCHARGE_PCT=10
+  fi
+  if [[ "$UPM_ULTRA_ENTER_CHARGE_PCT" =~ ^[0-9]+$ ]]; then
+    UPM_ULTRA_ENTER_CHARGE_PCT=$((10#$UPM_ULTRA_ENTER_CHARGE_PCT))
+  else
+    UPM_ULTRA_ENTER_CHARGE_PCT=4
+  fi
+  if [[ "$UPM_ULTRA_EXIT_CHARGE_PCT" =~ ^[0-9]+$ ]]; then
+    UPM_ULTRA_EXIT_CHARGE_PCT=$((10#$UPM_ULTRA_EXIT_CHARGE_PCT))
+  else
+    UPM_ULTRA_EXIT_CHARGE_PCT=6
+  fi
+  if [ "$UPM_ULTRA_ENTER_CHARGE_PCT" -ge "$UPM_ULTRA_EXIT_CHARGE_PCT" ]; then
+    UPM_ULTRA_ENTER_CHARGE_PCT=4
+    UPM_ULTRA_EXIT_CHARGE_PCT=6
+  fi
+
   case "${1:-}" in
     enable) check_root; upm_enable ;;
     disable) check_root; upm_disable ;;
@@ -166,14 +196,21 @@ main() {
     monitor_battery) check_root; upm_monitor_battery false ;;
     dry_run_monitor_battery) check_root; upm_monitor_battery true ;;
     power) check_root; upm_cmd_power "${2:-}" ;;
+    mode) check_root; upm_cmd_mode "${2:-}" ;;
+    set-profile)
+      check_root
+      upm_cmd_set_profile "${2:-}" "${3:-}" "${4:-}"
+      ;;
+    reset-profile) check_root; upm_cmd_reset_profile "${2:-}" ;;
     bright) check_root; upm_cmd_bright "${2:-}" ;;
     test_logic)
       if [ -z "${5:-}" ]; then
         echo "Usage: upm test_logic <bl_power> <has_ext> <batt_cap>" \
-          "<is_charging>"
+          "<is_charging> [ultra_active] [locked_mode]"
         exit 1
       fi
-      upm_decide_target_state "$2" "$3" "$4" "$5"
+      upm_decide_target_state \
+        "$2" "$3" "$4" "$5" "${6:-false}" "${7:-auto}"
       ;;
     *) print_help ;;
   esac

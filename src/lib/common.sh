@@ -47,12 +47,11 @@ readonly BATT_FREQ_MODE_NORMAL="normal"
 readonly BATT_FREQ_MODE_POWER_SAVE="powersave"
 
 readonly DIR_PATH_UPM_STATE="${UPM_STATE_DIR:-/var/lib/upm}"
-readonly FILE_PATH_POWER_MANUAL_OVERRIDE=\
-"${DIR_PATH_UPM_STATE}/power_manual_override"
-readonly FILE_PATH_BRIGHT_MANUAL_OVERRIDE=\
-"${DIR_PATH_UPM_STATE}/bright_manual_override"
-readonly FILE_PATH_LOW_BATT_BREAKTHROUGH=\
-"${DIR_PATH_UPM_STATE}/low_battery_breakthrough"
+readonly FILE_PATH_PROFILES="${UPM_PROFILES_FILE:-/etc/upm/profiles.conf}"
+readonly FILE_PATH_ACTIVE_MODE="${DIR_PATH_UPM_STATE}/active_mode"
+readonly FILE_PATH_EXT_SLEEP="${DIR_PATH_RUN}/ext_display_sleep"
+readonly FILE_PATH_RUNTIME_STATE="${DIR_PATH_RUN}/runtime_state"
+readonly FILE_PATH_MODE_RELOAD="${DIR_PATH_RUN}/mode_reload"
 readonly FILE_PATH_KMON_STATE=\
 "${DIR_PATH_UPM_STATE}/kernel_mon.state"
 
@@ -68,7 +67,6 @@ readonly UPM_BRIGHTNESS_LOW_BATT="2"
 readonly UPM_BL_POWER_OFF="4"
 
 readonly UPM_BATT_CAP_FULL="100"
-readonly UPM_BATT_CAP_LOW="30"
 readonly UPM_BATT_STATE_CHARGING="Charging"
 readonly UPM_BATT_STATE_FULL="Full"
 readonly UPM_BATT_STATE_DISCHARGING="Discharging"
@@ -86,6 +84,7 @@ POWER_KEY_EVTEST_PID=""
 POWER_KEY_FIFO_PATH=""
 BATT_UDEV_PID=""
 BATT_INOTIFY_PID=""
+BATT_RUN_INOTIFY_PID=""
 BATT_FIFO_PATH=""
 
 SYS_PATH_BACKLIGHT=""
@@ -96,6 +95,14 @@ UPM_ENABLE_DEBUG="${UPM_ENABLE_DEBUG:-false}"
 UPM_LONG_PRESS_SEC="${UPM_LONG_PRESS_SEC:-10}"
 UPM_BATT_STATE_DEBOUNCE_SEC="${UPM_BATT_STATE_DEBOUNCE_SEC:-5}"
 UPM_ENABLE_KERNEL_MON="${UPM_ENABLE_KERNEL_MON:-auto}"
+UPM_BATT_CAP_LOW="${UPM_BATT_CAP_LOW:-30}"
+UPM_ULTRA_ENTER_DISCHARGE_PCT="${UPM_ULTRA_ENTER_DISCHARGE_PCT:-10}"
+UPM_ULTRA_ENTER_CHARGE_PCT="${UPM_ULTRA_ENTER_CHARGE_PCT:-4}"
+UPM_ULTRA_EXIT_CHARGE_PCT="${UPM_ULTRA_EXIT_CHARGE_PCT:-6}"
+UPM_ULTRA_CORES="${UPM_ULTRA_CORES:-1}"
+UPM_ULTRA_FREQ="${UPM_ULTRA_FREQ:-1500000}"
+UPM_ULTRA_BRIGHT="${UPM_ULTRA_BRIGHT:-2}"
+UPM_UI_LANG="${UPM_UI_LANG:-auto}"
 UPM_MON_ACTIVE="false"
 KMON_STATE_MARKED_RUNNING="false"
 LAST_UPM_MON_ALERTS="0"
@@ -103,10 +110,14 @@ BATT_CLEAN_EXIT="false"
 BATT_IS_DRY_RUN="false"
 LAST_BATT_LEVEL=""
 LAST_IS_CHARGING=""
+LAST_BL_POWER=""
+LAST_LAYER2_LOW_NOTIFIED="false"
 HW_BL_POWER="0"
 HW_HAS_EXT="false"
 HW_BATT_CAP="100"
 HW_IS_CHARGING="false"
+HW_ULTRA_ACTIVE="false"
+HW_LOCKED_MODE="auto"
 
 # ==============================================================================
 # log_msg
@@ -244,8 +255,12 @@ upm_notify_user() {
 _atomic_write_flag() {
   local file="$1"
   local value="$2"
-  local tmp="${file}.tmp.$$"
+  local dir tmp
+  dir="$(dirname "$file")"
+  mkdir -p "$dir" 2>/dev/null || true
+  tmp="${file}.tmp.${BASHPID:-$$}"
   if ! { printf '%s\n' "$value" > "$tmp" \
+    && chmod 0644 "$tmp" \
     && mv -f "$tmp" "$file"; }; then
     log_msg "ERROR" "Failed to write flag: $file"
     rm -f "$tmp" 2>/dev/null || true

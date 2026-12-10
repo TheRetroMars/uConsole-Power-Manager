@@ -10,7 +10,8 @@ setup_sandbox
 BATT_DIR="$UPM_SYS_DIR/class/power_supply/axp20x-battery"
 BL_DIR="$UPM_SYS_DIR/class/backlight/backlight"
 CPU_DIR="$UPM_SYS_DIR/devices/system/cpu/cpufreq/policy0"
-BREAK_FLAG="$UPM_STATE_DIR/low_battery_breakthrough"
+ACTIVE_MODE_FILE="$UPM_STATE_DIR/active_mode"
+RUNTIME_STATE_FILE="$UPM_RUN_DIR/runtime_state"
 LOCK_FILE="$UPM_RUN_DIR/upm_battery.lock"
 
 reset_state() {
@@ -22,9 +23,10 @@ reset_state() {
   printf '0\n' > "$BL_DIR/bl_power"
   printf '2400000\n' > "$CPU_DIR/scaling_max_freq"
   printf '2400000\n' > "$CPU_DIR/cpuinfo_max_freq"
-  rm -f "$BREAK_FLAG" "$LOCK_FILE"
-  rm -f "$UPM_STATE_DIR/power_manual_override"
-  rm -f "$UPM_STATE_DIR/bright_manual_override"
+  rm -f "$LOCK_FILE" "$ACTIVE_MODE_FILE" "$RUNTIME_STATE_FILE"
+  rm -f "$UPM_RUN_DIR/mode_reload" "$UPM_RUN_DIR/ext_display_sleep"
+  rm -f "$UPM_PROFILES_FILE"
+  cp "$REPO_ROOT/conf/profiles.conf" "$UPM_PROFILES_FILE"
   rm -f "$UPM_RUN_DIR"/upm_events_*.fifo
   rm -f "$SANDBOX/udev.in" "$SANDBOX/inotify.in"
 }
@@ -188,8 +190,8 @@ test_rapid_charger_plug_unplug() {
   reset_state
   printf '25\n' > "$BATT_DIR/capacity"
   printf 'Discharging\n' > "$BATT_DIR/status"
-  printf '3\n' > "$BL_DIR/brightness"
-  touch "$BREAK_FLAG"
+  printf '5\n' > "$BL_DIR/brightness"
+  printf 'custom\n' > "$ACTIVE_MODE_FILE"
 
   mkfifo "$SANDBOX/udev.in" "$SANDBOX/inotify.in"
   exec 3<>"$SANDBOX/udev.in"
@@ -201,17 +203,22 @@ test_rapid_charger_plug_unplug() {
   local mon_pid="$MON_PID"
   wait_for_monitor
 
-  assert_file_exists "$BREAK_FLAG" "breakthrough kept while discharging"
-  assert_eq "3" "$(cat "$BL_DIR/brightness")" "brightness kept with break"
+  assert_eq "custom" "$(cat "$ACTIVE_MODE_FILE")" \
+    "Layer 2 custom kept while discharging at 25%"
+  assert_eq "2400000" "$(cat "$CPU_DIR/scaling_max_freq")" \
+    "Layer 2 custom keeps 2.4GHz at 25%"
 
-  # Plug charger: clears breakthrough and bumps brightness to 5
+  # Switch to auto and plug charger: enters ac profile (2.4GHz, bright 5)
+  printf 'auto\n' > "$ACTIVE_MODE_FILE"
   printf 'Charging\n' > "$BATT_DIR/status"
   printf 'UDEV\n' >&3
-  sleep 0.15
-  assert_file_not_exists "$BREAK_FLAG" "charging clears breakthrough"
-  assert_eq "5" "$(cat "$BL_DIR/brightness")" "charging bumps brightness to 5"
+  sleep 0.25
+  assert_eq "2400000" "$(cat "$CPU_DIR/scaling_max_freq")" \
+    "charging in auto applies ac freq"
+  assert_contains "$(cat "$RUNTIME_STATE_FILE")" "EFFECTIVE_MODE=ac" \
+    "charging in auto records EFFECTIVE_MODE=ac"
 
-  # Unplug charger at 25%: dims brightness to 2 and enters powersave
+  # Unplug charger at 25%: enters powersave profile (1.5GHz, bright 2)
   printf 'Discharging\n' > "$BATT_DIR/status"
   printf 'UDEV\n' >&3
   sleep 0.25
@@ -225,11 +232,11 @@ test_rapid_charger_plug_unplug() {
 }
 
 test_boot_charging_and_dry_run() {
-  # Boot while charging clears stale breakthrough
+  # Boot while charging in auto applies ac profile immediately
   reset_state
   printf '25\n' > "$BATT_DIR/capacity"
   printf 'Charging\n' > "$BATT_DIR/status"
-  touch "$BREAK_FLAG"
+  printf 'auto\n' > "$ACTIVE_MODE_FILE"
 
   mkfifo "$SANDBOX/udev.in" "$SANDBOX/inotify.in"
   exec 3<>"$SANDBOX/udev.in"
@@ -241,7 +248,10 @@ test_boot_charging_and_dry_run() {
   local mon_pid="$MON_PID"
   wait_for_monitor
 
-  assert_file_not_exists "$BREAK_FLAG" "boot charging clears stale break"
+  assert_eq "2400000" "$(cat "$CPU_DIR/scaling_max_freq")" \
+    "boot charging applies ac freq"
+  assert_contains "$(cat "$RUNTIME_STATE_FILE")" "EFFECTIVE_MODE=ac" \
+    "boot charging writes EFFECTIVE_MODE=ac"
   kill -TERM "$mon_pid" 2>/dev/null || true
   wait "$mon_pid" 2>/dev/null || true
   exec 3>&- 4>&-
@@ -273,23 +283,26 @@ test_boot_charging_and_dry_run() {
     "dry_run does not mutate brightness"
   assert_not_contains "$(cat "$UPM_MOCK_LOG")" "batt_below_10" \
     "dry_run does not execute battery hooks"
+  assert_file_not_exists "$RUNTIME_STATE_FILE" \
+    "dry_run does not write runtime_state"
 
   kill -TERM "$mon_pid" 2>/dev/null || true
   wait "$mon_pid" 2>/dev/null || true
   exec 3>&- 4>&-
 
-  # Dry run while charging does not remove breakthrough flag
+  # Dry run preserves active_mode and writes no runtime_state
   reset_state
   printf '25\n' > "$BATT_DIR/capacity"
   printf 'Charging\n' > "$BATT_DIR/status"
-  touch "$BREAK_FLAG"
+  printf 'custom\n' > "$ACTIVE_MODE_FILE"
 
   (
     source_upm
     upm_read_hardware_sensors
     upm_check_and_fire_battery_hooks true
   ) >/dev/null 2>&1
-  assert_file_exists "$BREAK_FLAG" "dry_run preserves breakthrough flag"
+  assert_eq "custom" "$(cat "$ACTIVE_MODE_FILE")" \
+    "dry_run preserves active_mode"
 }
 
 test_bl_power_debounce_and_cleanup() {

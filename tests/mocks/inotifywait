@@ -2,6 +2,22 @@
 set -euo pipefail
 
 printf 'inotifywait %s\n' "$*" >> "${UPM_MOCK_LOG:-/dev/null}"
+is_run_watcher="false"
+for arg in "$@"; do
+  if [ "$arg" = "--format" ] \
+     || { [ -n "${UPM_RUN_DIR:-}" ] && [ "$arg" = "$UPM_RUN_DIR" ]; }; then
+    is_run_watcher="true"
+    break
+  fi
+done
+
+if [ "$is_run_watcher" = "true" ]; then
+  if [ -n "${UPM_MOCK_RUN_INOTIFY_PIPE:-}" ]; then
+    exec cat "$UPM_MOCK_RUN_INOTIFY_PIPE"
+  fi
+  exec sleep 60
+fi
+
 if [ -n "${UPM_MOCK_INOTIFY_PIPE:-}" ]; then
   exec cat "$UPM_MOCK_INOTIFY_PIPE"
 fi

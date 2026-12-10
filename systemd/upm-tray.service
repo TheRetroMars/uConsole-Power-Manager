@@ -1,0 +1,15 @@
+[Unit]
+Description=uConsole Power Manager System Tray
+After=graphical-session.target
+ConditionEnvironment=WAYLAND_DISPLAY
+StartLimitBurst=5
+StartLimitIntervalSec=300
+
+[Service]
+Type=simple
+ExecStart=/opt/upm/upm-tray
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

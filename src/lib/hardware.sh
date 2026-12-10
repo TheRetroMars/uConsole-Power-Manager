@@ -11,6 +11,8 @@ if [ -z "${UPM_LIB_DIR:-}" ]; then
 fi
 # shellcheck source=common.sh
 source "${UPM_LIB_DIR}/common.sh"
+# shellcheck source=profiles.sh
+source "${UPM_LIB_DIR}/profiles.sh"
 
 # ==============================================================================
 # _get_backlight_path
@@ -208,14 +210,25 @@ upm_read_hardware_sensors() {
   fi
 
   HW_HAS_EXT="false"
+  local drm_conn="false"
   for drm_status in "${DIR_PATH_SYS}"/class/drm/card*-HDMI-*/status; do
-    if [ -f "$drm_status" ]; then
-      if grep -q "^connected$" "$drm_status" 2>/dev/null; then
-        HW_HAS_EXT="true"
-        break
-      fi
+    if [ -f "$drm_status" ] \
+       && grep -q "^connected$" "$drm_status" 2>/dev/null; then
+      drm_conn="true"
+      break
     fi
   done
+  if [[ -r "$FILE_PATH_EXT_SLEEP" ]]; then
+    local ext_s
+    ext_s=$(cat "$FILE_PATH_EXT_SLEEP" 2>/dev/null || true)
+    if [[ "$ext_s" == "1" ]]; then
+      HW_HAS_EXT="false"
+    else
+      HW_HAS_EXT="$drm_conn"
+    fi
+  else
+    HW_HAS_EXT="$drm_conn"
+  fi
 
   HW_BATT_CAP="100"
   local batt_status="Discharging"
@@ -265,4 +278,140 @@ _get_current_brightness() {
   else
     printf '%s\n' "$UPM_BRIGHTNESS_DEFAULT"
   fi
+}
+
+# ==============================================================================
+# _upm_write_brightness
+#
+# Clamps and writes backlight brightness directly to sysfs.
+# ==============================================================================
+_upm_write_brightness() {
+  local new_b="$1"
+  local bl_path max_b
+  _get_backlight_path
+  bl_path="$SYS_PATH_BACKLIGHT"
+  if [[ -z "$bl_path" ]]; then
+    log_msg "ERROR" "Backlight path not found."
+    return 1
+  fi
+  max_b=$(cat "$bl_path/max_brightness" 2>/dev/null || true)
+  [ -n "$max_b" ] || max_b="9"
+  if [[ "$new_b" -gt "$max_b" ]]; then
+    new_b="$max_b"
+    log_msg "INFO" "Brightness clamped to maximum ($max_b)"
+  elif [[ "$new_b" -lt 2 ]]; then
+    new_b=2
+    log_msg "INFO" "Brightness clamped to minimum (2)"
+  fi
+  log_msg "INFO" "Setting brightness to $new_b"
+  if ! { printf '%s\n' "$new_b" > "$bl_path/brightness"; } 2>/dev/null; then
+    log_msg "ERROR" "Failed to apply brightness to $bl_path/brightness"
+    return 1
+  fi
+  return 0
+}
+
+# ==============================================================================
+# _upm_apply_cpuset
+#
+# Applies CPU core quota to user.slice via cgroup v2 AllowedCPUs.
+# ==============================================================================
+_upm_apply_cpuset() {
+  local cores="$1"
+  local mask="0-3"
+  case "$cores" in
+    1) mask="0" ;;
+    2) mask="0-1" ;;
+    4) mask="0-3" ;;
+    *) mask="0-3" ;;
+  esac
+  if ! systemctl set-property --runtime user.slice \
+     "AllowedCPUs=$mask" 2>/dev/null; then
+    log_msg "WARN" "cpuset AllowedCPUs=$mask failed; keeping default cores."
+  fi
+  return 0
+}
+
+# ==============================================================================
+# _upm_apply_profile
+#
+# Applies cores, CPU frequency, frequency hooks, brightness, and runtime_state.
+# ==============================================================================
+_upm_apply_profile() {
+  local mode="$1"
+  _upm_load_profiles
+
+  local cores freq bright is_ultra="false"
+  case "$mode" in
+    ac)
+      cores="$UPM_PROFILE_AC_CORES"
+      freq="$UPM_PROFILE_AC_FREQ"
+      bright="$UPM_PROFILE_AC_BRIGHT"
+      ;;
+    normal)
+      cores="$UPM_PROFILE_NORMAL_CORES"
+      freq="$UPM_PROFILE_NORMAL_FREQ"
+      bright="$UPM_PROFILE_NORMAL_BRIGHT"
+      ;;
+    powersave)
+      cores="$UPM_PROFILE_POWERSAVE_CORES"
+      freq="$UPM_PROFILE_POWERSAVE_FREQ"
+      bright="$UPM_PROFILE_POWERSAVE_BRIGHT"
+      ;;
+    custom)
+      cores="$UPM_PROFILE_CUSTOM_CORES"
+      freq="$UPM_PROFILE_CUSTOM_FREQ"
+      bright="$UPM_PROFILE_CUSTOM_BRIGHT"
+      ;;
+    ultra)
+      cores="$UPM_ULTRA_CORES"
+      freq="$UPM_ULTRA_FREQ"
+      bright="$UPM_ULTRA_BRIGHT"
+      is_ultra="true"
+      ;;
+    *)
+      log_msg "ERROR" "Unknown profile mode: $mode"
+      return 1
+      ;;
+  esac
+
+  log_msg "INFO" \
+    "Applying profile '$mode' (${cores}c, ${freq}kHz, bright=${bright})"
+  _upm_apply_cpuset "$cores"
+
+  local hw_max
+  hw_max=$(cat "$DIR_PATH_CPU_POLICY/cpuinfo_max_freq" 2>/dev/null || true)
+  if [[ "$hw_max" =~ ^[0-9]+$ ]] && [[ "$freq" -gt "$hw_max" ]]; then
+    freq="$hw_max"
+  fi
+  if ! { printf '%s\n' "$UPM_GOV_ONDEMAND" \
+    > "$DIR_PATH_CPU_POLICY/scaling_governor"; } 2>/dev/null; then
+    log_msg "ERROR" "Failed to set scaling_governor to ondemand"
+  fi
+  if ! { printf '%s\n' "$freq" \
+    > "$DIR_PATH_CPU_POLICY/scaling_max_freq"; } 2>/dev/null; then
+    log_msg "ERROR" "Failed to set scaling_max_freq to $freq"
+  fi
+
+  case "$mode" in
+    powersave|ultra) _run_hook "$HOOK_FREQ_POWERSAVE" ;;
+    ac|normal|custom) _run_hook "$HOOK_FREQ_RESTORE" ;;
+  esac
+
+  local cur_bl_power="$HW_BL_POWER"
+  _get_backlight_path
+  if [[ -n "$SYS_PATH_BACKLIGHT" \
+     && -f "$SYS_PATH_BACKLIGHT/bl_power" ]]; then
+    local fresh_bl
+    fresh_bl=$(cat "$SYS_PATH_BACKLIGHT/bl_power" 2>/dev/null || true)
+    [ -n "$fresh_bl" ] && cur_bl_power="$fresh_bl"
+  fi
+  if [[ "$cur_bl_power" != "$UPM_BL_POWER_OFF" ]]; then
+    _upm_write_brightness "$bright" || true
+  fi
+
+  local state_body
+  state_body=$(printf 'EFFECTIVE_MODE=%s\nULTRA_ACTIVE=%s' \
+    "$mode" "$is_ultra")
+  _atomic_write_flag "$FILE_PATH_RUNTIME_STATE" "$state_body"
 }

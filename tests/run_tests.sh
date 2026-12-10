@@ -30,6 +30,13 @@ fi
 if [ -f "$REPO_ROOT/conf/profiles.conf" ]; then
   length_files+=("$REPO_ROOT/conf/profiles.conf")
 fi
+for uif in "$REPO_ROOT"/ui/upm_tray/*.c \
+           "$REPO_ROOT"/ui/upm_tray/*.h \
+           "$REPO_ROOT/ui/upm_tray/Makefile"; do
+  if [ -f "$uif" ]; then
+    length_files+=("$uif")
+  fi
+done
 for doc in "$REPO_ROOT/README.md" "$REPO_ROOT/DESIGN.md"; do
   if [ -f "$doc" ]; then
     length_files+=("$doc")
@@ -77,6 +84,9 @@ printf '=== 4. Repository permission check (no +x) ===\n'
 perm_dirs=("$REPO_ROOT/src" "$REPO_ROOT/tests")
 if [ -d "$REPO_ROOT/kernel" ]; then
   perm_dirs+=("$REPO_ROOT/kernel")
+fi
+if [ -d "$REPO_ROOT/ui" ]; then
+  perm_dirs+=("$REPO_ROOT/ui")
 fi
 exec_files=$(find "${perm_dirs[@]}" -type f -perm /111)
 if [ -n "$exec_files" ]; then

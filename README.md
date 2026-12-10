@@ -26,9 +26,12 @@ The install script prompts (`[Y/n]`) to install missing packages (`evtest`,
     ```bash
     sudo bash install.sh
     ```
+    The installer also prompts (`[Y/n]`) to build and enable the optional
+    `upm-tray` right-side system tray icon (`systemd --user`, zero `sudoers`;
+    uses `pkexec` + Polkit).
     The services are enabled for boot (prompted to start immediately):
     1.  `upm_power_key_monitor.service`: Handles the power button events.
-    2.  `upm_batt_monitor.service`: Handles battery monitoring and CPU scaling.
+    2.  `upm_batt_monitor.service`: Handles battery monitoring and profiles.
 
 *   **Optional Kernel Monitor (CM5, 4KB page-size kernel):**
     ```bash
@@ -41,8 +44,8 @@ The install script prompts (`[Y/n]`) to install missing packages (`evtest`,
     ```bash
     sudo upm-uninstall
     ```
-    Removes services, binaries, and `upm_mon.ko`, while preserving
-    `/etc/upm/upm.conf` and `/opt/upm/hooks/` by default.
+    Removes services, binaries, `upm-tray`, and `upm_mon.ko`, while preserving
+    `/etc/upm/{upm,profiles}.conf` and `/opt/upm/hooks/` by default.
 
 ## 💻 CLI Commands
 
@@ -54,8 +57,14 @@ You can use the `upm` command in your terminal to control the system.
 *   `upm restart`: Restart the services (run this after changing settings).
 *   `upm status`: Show current configuration, `upm_mon.ko`, and services.
 *   `sudo upm reset_kernel_mon`: Reset `upm_mon` closed-loop state.
-*   `sudo upm power [powersave|balance]`: Set CPU power mode manually.
-*   `sudo upm bright [1-9|up|down]`: Adjust screen brightness manually.
+*   `sudo upm mode [auto|powersave|custom]`: Set Layer 2 operating mode.
+*   `sudo upm set-profile <p> <k> <v>`: Edit profile (`ac|normal|powersave|`
+    `custom`) key (`cores|freq|bright`).
+*   `sudo upm reset-profile <p>`: Reset one profile to factory defaults.
+*   `sudo upm power [powersave|balance|normal]`: Compatibility alias for
+    `upm mode` (`powersave` -> `powersave`, `balance|normal` -> `auto`).
+*   `sudo upm bright [2-9|up|down]`: Adjust screen brightness (syncs to active
+    profile in `profiles.conf`; blocked while `ultra` mode is active).
 *   `upm version`: Print installed UPM version.
 
 ### Development and Testing
@@ -64,8 +73,8 @@ You can use the `upm` command in your terminal to control the system.
 *   `upm dry_run_monitor_power_key`: Test power key monitor without shutdown.
 *   `upm dry_run_monitor_battery`: Run battery monitor without real CPU changes.
     It will send desktop notifications to show what it is doing.
-*   `upm test_logic <bl_power> <ext> <batt> <chg>`: Test the power save logic.
-    You can use this to quickly test the rules without waiting for 5 seconds.
+*   `upm test_logic <bl> <ext> <batt> <chg> [ultra] [locked]`: Test the
+    3-layer power policy matrix offline without waiting for debounce.
 *   `bash tests/run_tests.sh`: Run offline syntax, lint, and mock tests.
 *   `sudo bash tests/manual/test_upm_mon_{load_unload,verify,functional}.sh`:
     Run CM5 on-device manual tests for `upm_mon.ko` (not auto-run).
@@ -79,6 +88,40 @@ You can edit it with a text editor.
 *   **`UPM_LONG_PRESS_SEC`**: Power button hold time before shutdown (10-30s).
 *   **`UPM_BATT_STATE_DEBOUNCE_SEC`**: Debounce delay for CPU scaling (1-60s).
 *   **`UPM_ENABLE_KERNEL_MON`**: Kernel monitor (`"auto"`/`"true"`/`"false"`).
+*   **`UPM_BATT_CAP_LOW`**: Auto powersave threshold while discharging (`30`).
+*   **`UPM_ULTRA_*`**: Read-only ultra-powersave hysteresis (`10%` dischg,
+    `4%` enter / `6%` exit chg) and targets (`1` core, `1500000`, bright `2`).
+*   **`UPM_UI_LANG`**: System tray language (`"auto"`, `"en"`, or `"zh_TW"`).
+
+Per-mode cores, frequency, and brightness (`ac`, `normal`, `powersave`,
+`custom`) are stored in `/etc/upm/profiles.conf` (editable via `upm` or the
+system tray; `ultra` is read-only and controlled by `/etc/upm/upm.conf`).
+
+### System Tray UI (`upm-tray`, Optional)
+
+Click the UPM icon in the right `wf-panel-pi` system tray to open the
+2-level menu:
+
+- **Level 1 (Status & Quick Switch)**:
+  - 2 read-only status lines (current mode, cores/freq, brightness).
+  - Quick switch: `Auto`, `Powersave`, `Custom`.
+  - Profile submenus: `Configure: AC Power`, `Normal`, `Powersave`, `Custom`.
+  - 1 read-only summary line for `Ultra [Read-Only]`.
+- **Level 2 (Profile Settings)**:
+  - Directly pick Cores (`1`/`2`/`4`), Freq (`1.5`–`2.4 GHz`),
+    Bright (`2`/`3`/`5`/`7`/`9`), or `Reset Defaults`.
+- **Service Control**:
+  `systemctl --user status upm-tray.service`
+  `systemctl --user restart upm-tray.service`
+
+| UPM State | Tray Icon Name | Meaning |
+| :--- | :--- | :--- |
+| `ac` | `ac-adapter` | External AC power active |
+| `normal` | `battery-good` | Normal battery discharge |
+| `powersave` | `battery-low` | Powersave mode active |
+| `custom` | `power-profile-performance-symbolic` | Custom user profile locked |
+| `ultra` | `battery-caution` | Ultra low-battery lock |
+| `stopped` | `battery-missing` | Battery monitor stopped |
 
 > Warning: Always run `sudo upm restart` after editing `/etc/upm/upm.conf`.
 
@@ -142,9 +185,11 @@ If you need to fix problems, you can use these commands:
     ```bash
     sudo bash install.sh
     ```
+    安裝程式另會以 `[Y/n]` 詢問是否編譯並啟用選配 `upm-tray` 右側系統匣圖示
+    （`systemd --user`、零 `sudoers`，採 `pkexec`＋Polkit）。
     安裝會啟用開機自啟（並詢問是否立即啟動）：
     1.  `upm_power_key_monitor.service`：負責處理電源鍵事件。
-    2.  `upm_batt_monitor.service`：負責監控電池與調整 CPU 頻率。
+    2.  `upm_batt_monitor.service`：負責監控電池與套用效能設定檔。
 
 *   **選配核心模組（限 CM5 與 4KB 頁大小核心）：**
     ```bash
@@ -157,8 +202,8 @@ If you need to fix problems, you can use these commands:
     ```bash
     sudo upm-uninstall
     ```
-    移除服務、程式與 `upm_mon.ko`，預設保留 `/etc/upm/upm.conf` 與
-    `/opt/upm/hooks/`。
+    移除服務、程式、`upm-tray` 與 `upm_mon.ko`，預設保留
+    `/etc/upm/{upm,profiles}.conf` 與 `/opt/upm/hooks/`。
 
 ## 💻 CLI 指令操作
 
@@ -170,8 +215,14 @@ If you need to fix problems, you can use these commands:
 *   `upm restart`：重新啟動服務（更改設定後請執行這個指令）。
 *   `upm status`：顯示設定、`upm_mon.ko` 與背景服務狀態。
 *   `sudo upm reset_kernel_mon`：重置 `upm_mon` 三態閉環狀態檔。
-*   `sudo upm power [powersave|balance]`：手動切換 CPU 效能模式。
-*   `sudo upm bright [1-9|up|down]`：手動調整螢幕亮度。
+*   `sudo upm mode [auto|powersave|custom]`：設定第二層運作模式。
+*   `sudo upm set-profile <p> <k> <v>`：編輯模式（`ac|normal|powersave|`
+    `custom`）之 `cores`/`freq`/`bright`。
+*   `sudo upm reset-profile <p>`：將指定模式還原出廠預設值。
+*   `sudo upm power [powersave|balance|normal]`：相容別名（`powersave`
+    轉導 `powersave`、`balance|normal` 轉導 `auto`）。
+*   `sudo upm bright [2-9|up|down]`：手動調整螢幕亮度（同步回寫當下模式至
+    `profiles.conf`；處於 `ultra` 超級省電時鎖定拒寫）。
 *   `upm version`：顯示目前已安裝的 UPM 版本。
 
 ### 開發與測試
@@ -180,8 +231,8 @@ If you need to fix problems, you can use these commands:
 *   `upm dry_run_monitor_power_key`：測試按鍵監控，但不會真的關機。
 *   `upm dry_run_monitor_battery`：測試電池監控，但不會真的改變 CPU 頻率。
     它會傳送桌面通知來顯示它正在做什麼。
-*   `upm test_logic <bl_power> <ext> <batt> <chg>`：測試省電邏輯。
-    您可以使用這個指令快速測試規則，不需要等待 5 秒鐘。
+*   `upm test_logic <bl> <ext> <batt> <chg> [ultra] [locked]`：離線測試三層
+    優先權與遲滯策略，不需等待防抖秒數。
 *   `bash tests/run_tests.sh`：執行離線語法、靜態分析與 mock 測試。
 *   `sudo bash tests/manual/test_upm_mon_{load_unload,verify,functional}.sh`：
     於 CM5 實機手動測試 `upm_mon.ko`（不會由 `run_tests.sh` 自動執行）。
@@ -195,6 +246,38 @@ If you need to fix problems, you can use these commands:
 *   **`UPM_LONG_PRESS_SEC`**：長按電源鍵觸發關機的秒數（10–30 秒）。
 *   **`UPM_BATT_STATE_DEBOUNCE_SEC`**：CPU 降頻防抖延遲（1–60 秒）。
 *   **`UPM_ENABLE_KERNEL_MON`**：選配核心監控（`"auto"`/`"true"`/`"false"`）。
+*   **`UPM_BATT_CAP_LOW`**：自動省電低電量門檻（預設 `30`）。
+*   **`UPM_ULTRA_*`**：超級省電遲滯門檻（放電 `<10%`、充電 `<4%` 進入／
+    `>=6%` 解除）與唯讀目標（`1` 核、`1500000`、亮度 `2`）。
+*   **`UPM_UI_LANG`**：系統匣語系（`"auto"`、`"en"` 或 `"zh_TW"`）。
+
+各可編輯模式（`ac`、`normal`、`powersave`、`custom`）之核數、頻率與亮度儲存於
+`/etc/upm/profiles.conf`（可透過 `upm` 或系統匣調整；`ultra` 唯讀）。
+
+### 右側系統匣介面（`upm-tray`，選用）
+
+點擊右側 `wf-panel-pi` 系統匣內的 UPM 圖示開啟 2 層選單：
+
+- **第 1 層（狀態與模式快切）**：
+  - 2 行唯讀狀態（目前模式、核數／頻率、亮度）。
+  - 模式快切：`自動模式`、`省電`、`自訂模式`。
+  - 模式設定入口：`設定: 外接供電`、`正常放電`、`省電`、`自訂模式`。
+  - 1 行 `超級省電 [唯讀]` 參數摘要。
+- **第 2 層（模式參數設定）**：
+  - 展開任一模式後直接點選核數（`1`/`2`/`4`）、頻率
+    （`1.5`–`2.4 GHz`）、亮度（`2`/`3`/`5`/`7`/`9`）或 `還原預設`。
+- **服務管理**：
+  `systemctl --user status upm-tray.service`
+  `systemctl --user restart upm-tray.service`
+
+| UPM 狀態 | 系統匣圖示名稱 | 意義 |
+| :--- | :--- | :--- |
+| `ac` | `ac-adapter` | 外接供電模式 |
+| `normal` | `battery-good` | 正常放電模式 |
+| `powersave` | `battery-low` | 省電模式 |
+| `custom` | `power-profile-performance-symbolic` | 自訂模式（手動鎖定） |
+| `ultra` | `battery-caution` | 超級省電強制鎖定 |
+| `stopped` | `battery-missing` | 電池監控服務已停止 |
 
 > 警告：修改 `/etc/upm/upm.conf` 後，請務必執行 `sudo upm restart`。
 

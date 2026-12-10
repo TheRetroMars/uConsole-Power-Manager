@@ -68,4 +68,68 @@ exec_files=$(find "$REPO_ROOT/src" "$REPO_ROOT/tests" \
   -type f -perm /111 2>/dev/null || true)
 assert_eq "" "$exec_files" "no +x files in src/ or tests/"
 
+# 5. Plan 04 installer security, Polkit, permissions, and 1:1 uninstall
+assert_not_contains "$install_content" "/etc/sudoers.d/" \
+  "T-INS-01 never installs sudoers"
+assert_not_contains "$install_content" "visudo" \
+  "T-INS-01 never invokes visudo"
+assert_not_contains "$install_content" "groupadd" \
+  "T-INS-01 never creates custom group"
+assert_contains "$install_content" 'SUDO_USER" != "root"' \
+  "T-INS-02 excludes SUDO_USER=root"
+assert_contains "$install_content" "org.uconsole.upm.ui-helper" \
+  "T-INS-02 adds Polkit ui-helper rule"
+assert_contains "$install_content" "subject.local == true" \
+  "T-INS-02 requires local session for ui-helper"
+assert_contains "$install_content" "subject.active == true" \
+  "T-INS-02 requires active session for ui-helper"
+# shellcheck disable=SC2016
+assert_contains "$install_content" 'chown root:root "$dest"' \
+  "T-INS-03 locks hook ownership even when skipped"
+assert_contains "$install_content" \
+  "chmod 0644 /etc/upm/upm.conf /etc/upm/profiles.conf" \
+  "T-INS-03 locks /etc/upm configs 0644"
+
+install_code_only=$(printf '%s\n' "$install_content" \
+  | grep -v '^[[:space:]]*#')
+labwc_writes=$(printf '%s\n' "$install_code_only" \
+  | grep -E '(>|cp|mv|install|tee|sed).*(rc|menu)\.xml' || true)
+assert_eq "" "$labwc_writes" \
+  "T-TRY-02 never writes user labwc rc.xml or menu.xml"
+
+for target in \
+  "/opt/upm/lib" \
+  "/opt/upm/i18n" \
+  "/opt/upm/upm-tray" \
+  "upm-tray.service" \
+  "/usr/local/libexec/upm-ui-helper" \
+  "/usr/share/polkit-1/actions/org.uconsole.upm.policy"
+do
+  assert_contains "$uninst_body" "$target" \
+    "T-TRY-04 generate_uninstaller removes $target"
+done
+
+assert_file_exists "$REPO_ROOT/ui/upm_tray/upm_tray_core.h" \
+  "T-TRY-01 upm_tray_core.h exists"
+assert_file_exists "$REPO_ROOT/ui/upm_tray/upm_tray_core.c" \
+  "T-TRY-01 upm_tray_core.c exists"
+assert_file_exists "$REPO_ROOT/ui/upm_tray/upm_tray.c" \
+  "T-TRY-01 upm_tray.c exists"
+assert_file_exists "$REPO_ROOT/ui/upm_tray/test_upm_tray.c" \
+  "T-TRY-01 test_upm_tray.c exists"
+assert_file_exists "$REPO_ROOT/ui/upm_tray/Makefile" \
+  "T-TRY-01 upm_tray Makefile exists"
+assert_file_exists "$REPO_ROOT/systemd/upm-tray.service" \
+  "T-TRY-01 upm-tray.service exists"
+assert_contains "$install_content" "/opt/upm/upm-tray" \
+  "T-TRY-03 install.sh deploys /opt/upm/upm-tray"
+assert_contains "$install_content" "upm-tray.service" \
+  "T-TRY-03 install.sh deploys upm-tray.service"
+
+run_tests_content=$(cat "$REPO_ROOT/tests/run_tests.sh")
+for path_pat in 'src/lib/*.sh' 'src/i18n/*.sh' 'conf/profiles.conf'; do
+  assert_contains "$run_tests_content" "$path_pat" \
+    "T-INS-05 run_tests.sh tracks $path_pat"
+done
+
 test_summary
