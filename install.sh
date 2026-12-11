@@ -352,6 +352,10 @@ install_tray_ui() {
   install -o "$SUDO_USER" -g "$SUDO_USER" -m 0644 \
     "${SCRIPT_DIR}/systemd/upm-tray.service" \
     "$user_home/.config/systemd/user/upm-tray.service"
+  sudo -u "$SUDO_USER" mkdir -p "$user_home/.config/autostart"
+  install -o "$SUDO_USER" -g "$SUDO_USER" -m 0644 \
+    "${SCRIPT_DIR}/systemd/upm-tray.desktop" \
+    "$user_home/.config/autostart/upm-tray.desktop"
 
   [ -n "$target_uid" ] && [ "$target_uid" != "0" ] || return 0
   [ -S "/run/user/${target_uid}/bus" ] || return 0
@@ -375,7 +379,7 @@ install_tray_ui() {
   sudo -u "$SUDO_USER" \
     XDG_RUNTIME_DIR="/run/user/${target_uid}" \
     DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${target_uid}/bus" \
-    systemctl --user enable upm-tray.service || true
+    systemctl --user reenable upm-tray.service || true
   sudo -u "$SUDO_USER" \
     XDG_RUNTIME_DIR="/run/user/${target_uid}" \
     DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${target_uid}/bus" \
@@ -445,11 +449,12 @@ if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
         2>/dev/null || true
     fi
     rm -f "$USER_HOME/.config/systemd/user/upm-tray.service"
+    rm -f "$USER_HOME/.config/autostart/upm-tray.desktop"
     pkill -u "$SUDO_USER" -x upm-tray 2>/dev/null || true
   fi
 else
   echo "Note: Disable and remove ~/.config/systemd/user/upm-tray.service"
-  echo "manually if installed."
+  echo "and ~/.config/autostart/upm-tray.desktop manually if installed."
 fi
 rm -f /etc/polkit-1/rules.d/99-upm-pishutdown.rules
 rm -f /usr/local/bin/upm-uninstall

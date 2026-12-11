@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=uConsole Power Manager Tray
+Exec=sh -c 'systemctl --user import-environment WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP && systemctl --user start --no-block upm-tray.service'
+NoDisplay=true
+X-GNOME-Autostart-enabled=true

@@ -102,13 +102,49 @@ upm_stop() {
 }
 
 # ==============================================================================
+# _upm_restart_tray_service
+#
+# Restarts the active desktop user's UPM tray service if installed.
+#
+# Globals:
+#   SERVICE_TRAY
+#   DIR_PATH_RUN_USER
+# Arguments:
+#   None
+# Outputs:
+#   Writes info or warning messages to stdout.
+# Returns:
+#   0 on success.
+# ==============================================================================
+_upm_restart_tray_service() {
+  local user="" uid user_home
+  user=$(_upm_find_active_user || true)
+  [ -n "$user" ] || return 0
+  uid=$(id -u "$user" 2>/dev/null || true)
+  user_home=$(getent passwd "$user" | cut -d: -f6 || true)
+  [ -n "$uid" ] && [ "$uid" != "0" ] || return 0
+  [ -n "$user_home" ] \
+    && [ -f "$user_home/.config/systemd/user/${SERVICE_TRAY}" ] || return 0
+  [ -S "${DIR_PATH_RUN_USER}/${uid}/bus" ] || return 0
+  if sudo -u "$user" \
+    XDG_RUNTIME_DIR="${DIR_PATH_RUN_USER}/${uid}" \
+    DBUS_SESSION_BUS_ADDRESS="unix:path=${DIR_PATH_RUN_USER}/${uid}/bus" \
+    systemctl --user restart "$SERVICE_TRAY" >/dev/null 2>&1; then
+    log_msg "INFO" "Tray service restarted ($user)."
+  else
+    log_msg "WARN" "Failed to restart $SERVICE_TRAY for $user."
+  fi
+}
+
+# ==============================================================================
 # upm_restart
 #
-# Restarts the systemd services.
+# Restarts the systemd services and the optional user tray service.
 #
 # Globals:
 #   SERVICE_POWER
 #   SERVICE_BATT
+#   SERVICE_TRAY
 # Arguments:
 #   None
 # Outputs:
@@ -119,6 +155,7 @@ upm_stop() {
 upm_restart() {
   sudo systemctl restart "$SERVICE_POWER" "$SERVICE_BATT"
   log_msg "INFO" "Services restarted."
+  _upm_restart_tray_service
 }
 
 # ==============================================================================

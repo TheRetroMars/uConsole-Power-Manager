@@ -54,7 +54,7 @@ You can use the `upm` command in your terminal to control the system.
 ### Service Management
 *   `upm enable` / `upm disable`: Turn auto-start on boot on or off.
 *   `upm start` / `upm stop`: Start or stop the background services now.
-*   `upm restart`: Restart the services (run this after changing settings).
+*   `upm restart`: Restart the services (and `upm-tray.service` if installed).
 *   `upm status`: Show current configuration, `upm_mon.ko`, and services.
 *   `sudo upm reset_kernel_mon`: Reset `upm_mon` closed-loop state.
 *   `sudo upm mode [auto|powersave|custom]`: Set Layer 2 operating mode.
@@ -212,7 +212,7 @@ If you need to fix problems, you can use these commands:
 ### 服務管理
 *   `upm enable` / `upm disable`：開啟或關閉開機自動啟動。
 *   `upm start` / `upm stop`：立刻啟動或停止背景服務。
-*   `upm restart`：重新啟動服務（更改設定後請執行這個指令）。
+*   `upm restart`：重新啟動背景服務（若已安裝則同步重啟 `upm-tray.service`）。
 *   `upm status`：顯示設定、`upm_mon.ko` 與背景服務狀態。
 *   `sudo upm reset_kernel_mon`：重置 `upm_mon` 三態閉環狀態檔。
 *   `sudo upm mode [auto|powersave|custom]`：設定第二層運作模式。

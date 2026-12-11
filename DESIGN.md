@@ -298,7 +298,9 @@ prioritize this fake grep over the system grep, but only within the
   `/usr/share/polkit-1/actions/org.uconsole.upm.policy`: Polkit rules for
   passwordless power-off/reboot and local-active `org.uconsole.upm.ui-helper`.
 - `~/.config/systemd/user/upm-tray.service`: Optional user service for
-  `upm-tray` (`After=graphical-session.target`, `WAYLAND_DISPLAY`).
+  `upm-tray` (`WantedBy=graphical-session.target`, `WAYLAND_DISPLAY`).
+- `~/.config/autostart/upm-tray.desktop`: XDG autostart launcher that imports
+  `WAYLAND_DISPLAY` and starts `upm-tray.service` once desktop is ready.
 - `~/.local/fakebin/grep`: `pishutdown` HID workaround (`src/fakebin/grep`).
 - `/lib/modules/<kver>/extra/upm_mon.ko`: Optional locally built kernel module
   (loaded by `upm_batt_monitor.service`, never via `/etc/modules-load.d/`).
@@ -314,8 +316,8 @@ controlled `upm_mon.ko` loading occurs only after network and SSH are ready.
 `generate_uninstaller()` in `install.sh` stops and disables services, unloads
 and removes `/lib/modules/*/extra/upm_mon.ko*` (`depmod -a`), removes all
 binaries, `/opt/upm/{lib,i18n,upm-tray}`, `upm-ui-helper`,
-`org.uconsole.upm.policy`, `upm-tray.service`, version files, state
-(`/var/lib/upm`), logs, systemd units, and Polkit rules. User config
+`org.uconsole.upm.policy`, `upm-tray.service`, `upm-tray.desktop`, version
+files, state (`/var/lib/upm`), logs, systemd units, and Polkit rules. User
 (`/etc/upm/{upm,profiles}.conf`) and hooks (`/opt/upm/hooks/`) are preserved.
 
 ### 3.4 System Tray (`ui/upm_tray/`) Menu-to-Command Mapping & 6-State Icons
@@ -679,7 +681,9 @@ exit 0，其餘情況則委託給系統 `/bin/grep`。
   `/usr/share/polkit-1/actions/org.uconsole.upm.policy`：允許桌面使用者免密碼
   執行關機／重開機與本機作用中工作階段之 `org.uconsole.upm.ui-helper`。
 - `~/.config/systemd/user/upm-tray.service`：選配使用者層級 `upm-tray` 服務
-  （`After=graphical-session.target`、`WAYLAND_DISPLAY`）。
+  （`WantedBy=graphical-session.target`、`WAYLAND_DISPLAY`）。
+- `~/.config/autostart/upm-tray.desktop`：XDG 自啟動項目，於桌面就緒後匯入
+  `WAYLAND_DISPLAY` 並啟動 `upm-tray.service`。
 - `~/.local/fakebin/grep`：`pishutdown` HID 偵測繞過腳本
   （`src/fakebin/grep`）。
 - `/lib/modules/<kver>/extra/upm_mon.ko`：選配本機編譯核心模組（由
@@ -696,9 +700,9 @@ exit 0，其餘情況則委託給系統 `/bin/grep`。
 `install.sh` 中的 `generate_uninstaller()` 會停止並停用服務、卸載並移除
 `/lib/modules/*/extra/upm_mon.ko*`（`depmod -a`），並 1:1 清除程式本體、
 `/opt/upm/{lib,i18n,upm-tray}`、`upm-ui-helper`、`org.uconsole.upm.policy`、
-`upm-tray.service`、版本檔、執行期狀態（`/var/lib/upm`）、日誌、systemd 單位
-與 Polkit 規則；使用者設定檔（`/etc/upm/{upm,profiles}.conf`）與 hooks
-（`/opt/upm/hooks/`）預設予以保留。
+`upm-tray.service`、`upm-tray.desktop`、版本檔、執行期狀態（`/var/lib/upm`）
+、日誌、systemd 單位與 Polkit 規則；使用者設定檔（`/etc/upm/{upm,profiles}.conf`）
+與 hooks（`/opt/upm/hooks/`）預設予以保留。
 
 ### 3.4 系統匣（`ui/upm_tray/`）2 層選單呼叫對應與 6 態圖示
 `upm-tray` 以 `systemd --user`（`upm-tray.service`）執行，透過 `GFileMonitor`

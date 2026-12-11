@@ -11,6 +11,7 @@ readonly FILE_PATH_CONF="${UPM_CONF_FILE:-/etc/upm/upm.conf}"
 readonly FILE_PATH_VERSION="${UPM_VERSION_FILE:-/opt/upm/upm.version}"
 readonly SERVICE_POWER="upm_power_key_monitor.service"
 readonly SERVICE_BATT="upm_batt_monitor.service"
+readonly SERVICE_TRAY="upm-tray.service"
 readonly DIR_PATH_RUN="${UPM_RUN_DIR:-/run/upm}"
 readonly FILE_PATH_POWER_KEY_LOCK="${DIR_PATH_RUN}/upm_power_key.lock"
 readonly FILE_PATH_BATTERY_LOCK="${DIR_PATH_RUN}/upm_battery.lock"
@@ -193,6 +194,36 @@ upm_kill_timer_safely() {
 }
 
 # ==============================================================================
+# _upm_find_active_user
+#
+# Prints the username of the first active non-root logind session.
+#
+# Globals:
+#   UPM_DISABLE_LOGINCTL
+# Arguments:
+#   None
+# Outputs:
+#   Writes active username to stdout if found.
+# Returns:
+#   0 on success.
+# ==============================================================================
+_upm_find_active_user() {
+  [ "${UPM_DISABLE_LOGINCTL:-false}" = "true" ] && return 0
+  command -v loginctl >/dev/null 2>&1 || return 0
+  local sid sstate suser
+  while read -r sid _ suser _; do
+    [ -z "${sid:-}" ] && continue
+    [ -z "${suser:-}" ] || [ "$suser" = "root" ] && continue
+    sstate=$(loginctl show-session "$sid" -p State --value \
+      2>/dev/null || true)
+    if [ "$sstate" = "active" ]; then
+      printf '%s\n' "$suser"
+      return 0
+    fi
+  done < <(loginctl list-sessions --no-legend 2>/dev/null || true)
+}
+
+# ==============================================================================
 # upm_notify_user
 #
 # Sends a desktop notification to the current active user.
@@ -209,20 +240,7 @@ upm_kill_timer_safely() {
 upm_notify_user() {
   local msg="$1"
   local user=""
-  if [ "${UPM_DISABLE_LOGINCTL:-false}" != "true" ] && \
-     command -v loginctl >/dev/null 2>&1; then
-    local sid sstate suser
-    while read -r sid _ suser _; do
-      [ -z "${sid:-}" ] && continue
-      [ -z "${suser:-}" ] || [ "$suser" = "root" ] && continue
-      sstate=$(loginctl show-session "$sid" -p State --value \
-        2>/dev/null || true)
-      if [ "$sstate" = "active" ]; then
-        user="$suser"
-        break
-      fi
-    done < <(loginctl list-sessions --no-legend 2>/dev/null || true)
-  fi
+  user=$(_upm_find_active_user || true)
   if [ -z "$user" ]; then
     user=$(who | awk 'NR==1 {print $1}' || true)
   fi
